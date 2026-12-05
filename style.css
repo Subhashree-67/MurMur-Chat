@@ -1015,3 +1015,10 @@ dialog::backdrop {
         transition: none !important;
     }
 }
+.msg-receipt {
+    display: block;
+    font-size: 10px;
+    opacity: 0.7;
+    text-align: right;
+    margin: 3px 5px 0;
+}
