@@ -4,7 +4,8 @@
 /* ============================================================
    MURMUR — Firebase client
    Firestore: profiles, requests, conversations, messages
-   Realtime Database: online presence
+   Realtime Database: online presence, typing indicators
+   Features: read receipts, groups, blocking, reporting
    ============================================================ */
 
 import { initializeApp } from
@@ -49,6 +50,7 @@ const PAGE_SIZE = 50;
 const MAX_MESSAGE_LEN = 2000;
 const MAX_BIO_LEN = 160;
 const USERNAME_RE = /^[A-Za-z0-9_]{3,20}$/;
+const TYPING_TIMEOUT = 1800;
 
 /* -------------------- State -------------------- */
 
@@ -63,14 +65,23 @@ const state = {
     incoming: [],
     outgoing: [],
     online: new Set(),
+
     activeConvId: null,
     activeProfileId: null,
     profileView: null,
+
     groupMembers: [],
     tab: 'chats',
+
     unsubscribers: [],
     presenceUnsub: null,
     messageUnsub: null,
+    typingUnsubs: [],
+
+    typingTimer: null,
+    typingUsers: new Set(),
+    typingActive: false,
+
     reportTarget: null,
     searchSeq: 0,
     sending: false
@@ -285,6 +296,9 @@ function stopMessageListener() {
         state.messageUnsub();
         state.messageUnsub = null;
     }
+
+    stopTypingListeners();
+    clearTypingStatus();
 }
 
 function showView(name) {
@@ -604,6 +618,10 @@ function teardown() {
         activeProfileId: null,
         profileView: null,
         groupMembers: [],
+        typingUnsubs: [],
+        typingUsers: new Set(),
+        typingTimer: null,
+        typingActive: false,
         reportTarget: null,
         sending: false
     });
@@ -734,7 +752,6 @@ async function fetchMessages(convId, cursor = null) {
     const hasMore = snap.docs.length > PAGE_SIZE;
     const pageDocs = snap.docs.slice(0, PAGE_SIZE);
 
-    // Keep the oldest document in this page as the next pagination cursor.
     const nextCursor = pageDocs.length
         ? pageDocs[pageDocs.length - 1]
         : null;
@@ -751,7 +768,8 @@ async function fetchMessages(convId, cursor = null) {
             conversation_id: convId,
             sender_id: m.senderId,
             body: m.body,
-            created_at: m.createdAt
+            created_at: m.createdAt,
+            readBy: Array.isArray(m.readBy) ? m.readBy : []
         })),
         hasMore,
         cursor: nextCursor
@@ -1053,6 +1071,7 @@ async function openConversation(id) {
     state.activeProfileId = null;
     state.profileView = null;
     state.groupMembers = [];
+    state.typingUsers.clear();
 
     showView('chat');
     renderConversations();
@@ -1083,6 +1102,8 @@ async function openConversation(id) {
         scrollToBottom();
 
         subscribeMessages(id);
+        subscribeTyping(id);
+
         await markRead(id);
 
         if (conv.type === 'group') {
@@ -1123,11 +1144,23 @@ function updateChatHeader() {
         })
     );
 
-    $('#chat-sub').textContent = isDM
-        ? (state.online.has(conv.other_user_id)
-            ? 'Online'
-            : 'Offline')
-        : `${conv.memberIds?.length || 0} members`;
+    const typingNames = [...state.typingUsers]
+        .map(uid => usernameOf(uid));
+
+    if (typingNames.length === 1) {
+        $('#chat-sub').textContent = isDM
+            ? 'Typing…'
+            : `${typingNames[0]} is typing…`;
+    } else if (typingNames.length > 1) {
+        $('#chat-sub').textContent =
+            `${typingNames.length} people are typing…`;
+    } else {
+        $('#chat-sub').textContent = isDM
+            ? (state.online.has(conv.other_user_id)
+                ? 'Online'
+                : 'Offline')
+            : `${conv.memberIds?.length || 0} members`;
+    }
 
     $('#btn-chat-info').textContent = isDM
         ? 'Profile'
@@ -1224,6 +1257,30 @@ function renderMessages() {
 
         box.append(row);
 
+        if (mine) {
+            let receipt = 'Sent';
+
+            if (conv.type === 'dm') {
+                const recipientId = otherMember(conv);
+
+                if (message.readBy?.includes(recipientId)) {
+                    receipt = 'Seen';
+                }
+            } else {
+                const readers = (message.readBy || [])
+                    .filter(uid => uid !== message.sender_id);
+
+                if (readers.length > 0) {
+                    receipt = `Seen by ${readers.length}`;
+                }
+            }
+
+            row.append(el('span', {
+                class: 'msg-receipt',
+                text: receipt
+            }));
+        }
+
         lastSender = message.sender_id;
         lastTime = date.getTime();
     }
@@ -1268,10 +1325,47 @@ async function loadOlder() {
 
         box.scrollTop = box.scrollHeight - oldHeight;
 
+        await markMessagesRead(id);
+
     } catch (error) {
         console.error(error);
         toast('Could not load earlier messages.', 'error');
     }
+}
+
+/* -------------------- Read receipts -------------------- */
+
+async function markMessagesRead(convId) {
+    const bucket = state.msgs.get(convId);
+
+    if (!bucket || state.activeConvId !== convId) return;
+
+    if (document.visibilityState !== 'visible') return;
+
+    const unreadMessages = bucket.items.filter(message =>
+        message.sender_id !== state.me.id &&
+        !message.readBy?.includes(state.me.id)
+    );
+
+    await Promise.all(unreadMessages.map(async message => {
+        try {
+            await updateDoc(
+                doc(
+                    db,
+                    'conversations',
+                    convId,
+                    'messages',
+                    message.id
+                ),
+                {
+                    readBy: arrayUnion(state.me.id)
+                }
+            );
+
+        } catch (error) {
+            console.error('Read receipt update:', error);
+        }
+    }));
 }
 
 async function markRead(convId) {
@@ -1287,10 +1381,15 @@ async function markRead(convId) {
         await updateDoc(doc(db, 'conversations', convId), {
             [`unreadCounts.${state.me.id}`]: 0
         });
+
+        await markMessagesRead(convId);
+
     } catch (error) {
         console.error('Mark read:', error);
     }
 }
+
+/* -------------------- Send messages -------------------- */
 
 async function sendMessage(event) {
     event.preventDefault();
@@ -1354,7 +1453,8 @@ async function sendMessage(event) {
             transaction.set(messageRef, {
                 senderId: state.me.id,
                 body,
-                createdAt: serverTimestamp()
+                createdAt: serverTimestamp(),
+                readBy: [state.me.id]
             });
 
             transaction.update(convRef, {
@@ -1367,6 +1467,8 @@ async function sendMessage(event) {
 
         input.value = '';
         autosize(input);
+
+        await setTypingStatus(false);
 
     } catch (error) {
         console.error(error);
@@ -1472,7 +1574,10 @@ function subscribeMessages(convId) {
                 conversation_id: convId,
                 sender_id: d.data().senderId,
                 body: d.data().body,
-                created_at: d.data().createdAt
+                created_at: d.data().createdAt,
+                readBy: Array.isArray(d.data().readBy)
+                    ? d.data().readBy
+                    : []
             })).reverse();
 
             const bucket = state.msgs.get(convId);
@@ -1488,7 +1593,6 @@ function subscribeMessages(convId) {
 
             const latestIds = new Set(rows.map(m => m.id));
 
-            // Keep older pages already loaded by the user.
             const olderMessages = (bucket?.items || [])
                 .filter(m => !latestIds.has(m.id));
 
@@ -1516,6 +1620,8 @@ function subscribeMessages(convId) {
             if (nearBottom || newOwnMessage) {
                 scrollToBottom();
             }
+
+            markMessagesRead(convId).catch(console.error);
         },
 
         error => {
@@ -1523,6 +1629,148 @@ function subscribeMessages(convId) {
             toast('Could not sync messages.', 'error');
         }
     );
+}
+
+/* -------------------- Typing indicators -------------------- */
+
+function stopTypingListeners() {
+    state.typingUnsubs.forEach(unsub => {
+        try {
+            unsub();
+        } catch (error) {
+            console.error('Typing listener cleanup:', error);
+        }
+    });
+
+    state.typingUnsubs = [];
+    state.typingUsers.clear();
+
+    if (state.typingTimer) {
+        clearTimeout(state.typingTimer);
+        state.typingTimer = null;
+    }
+
+    state.typingActive = false;
+}
+
+function clearTypingStatus() {
+    if (!state.me || !state.activeConvId) return;
+
+    const typingRef = ref(
+        rtdb,
+        `typing/${state.activeConvId}/${state.me.id}`
+    );
+
+    set(typingRef, {
+        isTyping: false,
+        lastChanged: Date.now()
+    }).catch(error => {
+        console.error('Clear typing status:', error);
+    });
+}
+
+async function setTypingStatus(isTyping) {
+    const convId = state.activeConvId;
+    const uid = state.me?.id;
+
+    if (!convId || !uid) return;
+
+    const typingRef = ref(
+        rtdb,
+        `typing/${convId}/${uid}`
+    );
+
+    if (!isTyping) {
+        if (state.typingTimer) {
+            clearTimeout(state.typingTimer);
+            state.typingTimer = null;
+        }
+
+        state.typingActive = false;
+
+        try {
+            await set(typingRef, {
+                isTyping: false,
+                lastChanged: Date.now()
+            });
+        } catch (error) {
+            console.error('Clear typing status:', error);
+        }
+
+        return;
+    }
+
+    if (!state.typingActive) {
+        state.typingActive = true;
+
+        try {
+            await onDisconnect(typingRef).set({
+                isTyping: false,
+                lastChanged: rtdbServerTimestamp()
+            });
+
+            if (
+                state.activeConvId !== convId ||
+                state.me?.id !== uid
+            ) return;
+
+            await set(typingRef, {
+                isTyping: true,
+                lastChanged: Date.now()
+            });
+
+        } catch (error) {
+            console.error('Typing update:', error);
+            state.typingActive = false;
+        }
+    }
+
+    if (state.typingTimer) {
+        clearTimeout(state.typingTimer);
+    }
+
+    state.typingTimer = setTimeout(() => {
+        if (state.activeConvId === convId) {
+            setTypingStatus(false);
+        }
+    }, TYPING_TIMEOUT);
+}
+
+function subscribeTyping(convId) {
+    stopTypingListeners();
+
+    const conv = getConv(convId);
+    if (!conv) return;
+
+    const otherIds = (conv.memberIds || [])
+        .filter(uid => uid !== state.me.id);
+
+    otherIds.forEach(uid => {
+        const typingRef = ref(
+            rtdb,
+            `typing/${convId}/${uid}`
+        );
+
+        const unsub = onValue(
+            typingRef,
+            snapshot => {
+                if (state.activeConvId !== convId) return;
+
+                const data = snapshot.val();
+
+                if (data?.isTyping === true) {
+                    state.typingUsers.add(uid);
+                } else {
+                    state.typingUsers.delete(uid);
+                }
+
+                updateChatHeader();
+            },
+            error => console.error('Typing listener:', error)
+        );
+
+        state.typingUnsubs.push(unsub);
+    });
 }
 
 /* -------------------- Presence -------------------- */
@@ -1729,7 +1977,6 @@ async function respondRequest(requestId, accept) {
                 }
             }
 
-            // All transaction reads happen before any writes.
             transaction.update(requestRef, {
                 status: accept ? 'accepted' : 'declined',
                 updatedAt: serverTimestamp()
@@ -2425,6 +2672,9 @@ function bindUI() {
 
     input.addEventListener('input', () => {
         autosize(input);
+
+        const hasText = input.value.trim().length > 0;
+        setTypingStatus(hasText);
     });
 
     input.addEventListener('keydown', event => {
@@ -2474,11 +2724,18 @@ function bindUI() {
     });
 
     document.addEventListener('visibilitychange', () => {
-        if (
-            document.visibilityState === 'visible' &&
-            state.activeConvId
-        ) {
-            markRead(state.activeConvId);
+        if (document.visibilityState === 'visible') {
+            if (state.activeConvId) {
+                markRead(state.activeConvId);
+            }
+        } else {
+            setTypingStatus(false);
+        }
+    });
+
+    window.addEventListener('pagehide', () => {
+        if (state.me && state.activeConvId) {
+            clearTypingStatus();
         }
     });
 }
@@ -2490,7 +2747,6 @@ async function init() {
     setAuthMode('login');
 
     onAuthStateChanged(auth, async user => {
-        // submitAuth() starts the app after registration/login completes.
         if (authActionInProgress) return;
 
         if (user) {
