@@ -119,11 +119,16 @@
                 <section id="panel-me" class="panel" hidden>
                     <div class="me-card">
                         <div id="me-avatar"></div>
-                        <div>
+                        <div class="me-info">
                             <div id="me-username" class="me-name"></div>
                             <div class="muted small">Your username can't be changed.</div>
+                            <div class="photo-actions">
+                                <button id="btn-change-photo" class="btn small" type="button">Change photo</button>
+                                <button id="btn-remove-photo" class="btn small ghost" type="button">Remove</button>
+                            </div>
                         </div>
                     </div>
+                    <input id="pfp-input" type="file" accept="image/*" hidden>
 
                     <label class="field">
                         <span>
@@ -207,6 +212,7 @@
                         <div id="chat-sub" class="chat-sub"></div>
                     </div>
 
+                    <button id="btn-chat-style" class="btn small" type="button">Style</button>
                     <button id="btn-chat-info" class="btn small" type="button">Info</button>
                 </header>
 
@@ -214,15 +220,63 @@
 
                 <form id="composer-form" class="composer">
                     <p id="composer-note" class="composer-note" hidden></p>
-                    <div class="composer-row">
+
+                    <div id="reply-bar" class="reply-bar" hidden>
+                        <div class="reply-bar-text">
+                            <strong id="reply-bar-name"></strong>
+                            <span id="reply-bar-preview"></span>
+                        </div>
+                        <button id="btn-reply-cancel" class="icon-btn" type="button" aria-label="Cancel reply">
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M6 6l12 12M18 6 6 18" />
+                            </svg>
+                        </button>
+                    </div>
+
+                    <div id="attach-preview" class="attach-preview" hidden>
+                        <img id="attach-thumb" class="attach-thumb" alt="" hidden>
+                        <div class="attach-meta">
+                            <span id="attach-name" class="attach-name"></span>
+                            <span id="attach-size" class="muted small"></span>
+                        </div>
+                        <button id="btn-attach-remove" class="icon-btn" type="button" aria-label="Remove attachment">
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M6 6l12 12M18 6 6 18" />
+                            </svg>
+                        </button>
+                    </div>
+
+                    <div id="rec-bar" class="rec-bar" hidden>
+                        <i class="rec-dot"></i>
+                        <span id="rec-time" class="rec-time">0:00</span>
+                        <span class="muted small rec-label">Recording…</span>
+                        <button id="btn-rec-cancel" class="btn small" type="button">Cancel</button>
+                        <button id="btn-rec-send" class="btn small primary" type="button">Send</button>
+                    </div>
+
+                    <div id="composer-row" class="composer-row">
+                        <button id="btn-attach" class="icon-btn" type="button" aria-label="Attach file or image">
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path
+                                    d="M21 11.5l-8.6 8.6a5 5 0 0 1-7-7l8.6-8.6a3.4 3.4 0 0 1 5 5l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9" />
+                            </svg>
+                        </button>
                         <textarea id="composer-input" rows="1" maxlength="2000" placeholder="Write a message"
                             aria-label="Message"></textarea>
+                        <button id="btn-mic" class="icon-btn" type="button" aria-label="Record voice message">
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <rect x="9" y="3" width="6" height="11" rx="3" />
+                                <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+                            </svg>
+                        </button>
                         <button id="btn-send" class="send" type="submit" aria-label="Send">
                             <svg viewBox="0 0 24 24" aria-hidden="true">
                                 <path d="M5 12h13M13 6l6 6-6 6" />
                             </svg>
                         </button>
                     </div>
+
+                    <input id="file-input" type="file" hidden>
                 </form>
             </section>
 
@@ -289,6 +343,38 @@
             <div class="dlg-actions spread">
                 <button id="btn-leave-group" class="btn danger-text" type="button">Leave group</button>
                 <button class="btn" type="button" data-close>Close</button>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog id="dlg-style">
+        <div class="dlg-body">
+            <h3>Chat style</h3>
+            <p class="muted small style-note">Only you see these changes.</p>
+
+            <div class="field">
+                <span>Bubble color</span>
+                <div id="style-accents" class="swatches"></div>
+            </div>
+
+            <div class="field">
+                <span>Background</span>
+                <div id="style-wallpapers" class="wp-grid"></div>
+            </div>
+
+            <div class="dlg-actions spread">
+                <button id="btn-style-reset" class="btn danger-text" type="button">Reset</button>
+                <button class="btn primary" type="button" data-close>Done</button>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog id="dlg-image">
+        <div class="viewer">
+            <img id="viewer-img" alt="">
+            <div class="dlg-actions">
+                <a id="viewer-dl" class="btn small" href="#" download>Download</a>
+                <button class="btn small primary" type="button" data-close>Close</button>
             </div>
         </div>
     </dialog>
