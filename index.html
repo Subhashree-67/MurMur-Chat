@@ -11,583 +11,336 @@
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
-
     <link rel="stylesheet" href="style.css">
 </head>
 
 <body>
 
-    <!-- Firebase configuration warning -->
-    <div id="config-warning" class="config-warning" hidden>
-        <strong>Firebase is not configured.</strong>
-        Check the Firebase configuration in <code>script.js</code>.
-    </div>
-
     <!-- ============ AUTHENTICATION ============ -->
-
     <section id="auth-screen" class="auth" hidden>
-
         <div class="auth-box">
-
             <h1 class="brand">Murmur</h1>
             <p class="muted">Private conversations, kept simple.</p>
 
             <div class="segmented" role="tablist" aria-label="Authentication mode">
-
                 <button id="tab-login" class="seg active" type="button" role="tab" aria-selected="true"
-                    aria-controls="auth-form">
-                    Log in
-                </button>
-
+                    aria-controls="auth-form">Log in</button>
                 <button id="tab-register" class="seg" type="button" role="tab" aria-selected="false"
-                    aria-controls="auth-form">
-                    Register
-                </button>
-
+                    aria-controls="auth-form">Register</button>
             </div>
 
             <form id="auth-form" novalidate>
-
-                <!-- Email -->
                 <label id="email-row" class="field">
                     <span>Email address</span>
-
-                    <input id="auth-email" name="email" type="email" placeholder="you@example.com" autocomplete="email"
-                        maxlength="254" required>
+                    <input id="auth-email" name="email" type="email" placeholder="you@example.com"
+                        autocomplete="email" maxlength="254" required>
                 </label>
 
-                <!-- Username: registration only -->
                 <label id="username-row" class="field" hidden>
                     <span>Username</span>
-
                     <input id="auth-username" name="username" type="text" placeholder="Choose a username"
-                        autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3" maxlength="20">
+                        autocomplete="username" autocapitalize="none" spellcheck="false" minlength="3"
+                        maxlength="20">
                 </label>
 
-                <!-- Password -->
                 <label class="field">
                     <span>Password</span>
-
                     <input id="auth-password" name="password" type="password" placeholder="Enter your password"
-                        autocomplete="current-password" minlength="6" maxlength="72" required>
+                        autocomplete="current-password" minlength="8" maxlength="72" required>
                 </label>
 
-                <!-- Confirm password: registration only -->
                 <label id="confirm-row" class="field" hidden>
                     <span>Confirm password</span>
-
-                    <input id="auth-confirm" name="confirm-password" type="password" placeholder="Confirm your password"
-                        autocomplete="new-password" minlength="6" maxlength="72">
+                    <input id="auth-confirm" name="confirm-password" type="password"
+                        placeholder="Confirm your password" autocomplete="new-password" minlength="8"
+                        maxlength="72">
                 </label>
 
                 <p id="auth-error" class="error" role="alert"></p>
 
-                <button id="auth-submit" class="btn primary block" type="submit">
-                    Log in
-                </button>
-
+                <button id="auth-submit" class="btn primary block" type="submit">Log in</button>
             </form>
 
             <p id="auth-hint" class="hint"></p>
-
         </div>
-
     </section>
 
 
     <!-- ============ MAIN APPLICATION ============ -->
-
     <div id="app" hidden>
 
-        <!-- Sidebar -->
         <aside id="sidebar" class="sidebar">
 
             <header class="side-head">
                 <h2 id="side-title">Chats</h2>
-
-                <button id="btn-new-group" class="btn small" type="button">
-                    New group
-                </button>
+                <button id="btn-new-group" class="btn small" type="button">New group</button>
             </header>
-
 
             <div class="side-body">
 
-                <!-- Chats -->
                 <section id="panel-chats" class="panel">
-
                     <ul id="chat-list" class="list"></ul>
-
                     <p id="chat-empty" class="empty-note">
                         No chats yet. Find someone in People and send a message request.
                     </p>
-
                 </section>
 
-
-                <!-- People -->
                 <section id="panel-people" class="panel" hidden>
-
                     <div class="search">
                         <input id="search-input" type="search" placeholder="Search usernames" maxlength="20"
                             autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Search users">
                     </div>
 
                     <div id="search-results-wrap" hidden>
-
                         <h3 class="section-label">Results</h3>
-
                         <ul id="search-results" class="list"></ul>
-
-                        <p id="search-empty" class="empty-note" hidden>
-                            No users found.
-                        </p>
-
+                        <p id="search-empty" class="empty-note" hidden>No users found.</p>
                     </div>
 
                     <h3 class="section-label">
                         Online now
                         <span id="online-count" class="count"></span>
                     </h3>
-
                     <ul id="online-list" class="list"></ul>
-
-                    <p id="online-empty" class="empty-note">
-                        Nobody else is online right now.
-                    </p>
-
+                    <p id="online-empty" class="empty-note">Nobody else is online right now.</p>
                 </section>
 
-
-                <!-- Requests -->
                 <section id="panel-requests" class="panel" hidden>
-
                     <h3 class="section-label">Received</h3>
-
                     <ul id="incoming-list" class="list"></ul>
-
-                    <p id="incoming-empty" class="empty-note">
-                        No pending requests.
-                    </p>
+                    <p id="incoming-empty" class="empty-note">No pending requests.</p>
 
                     <h3 class="section-label">Sent</h3>
-
                     <ul id="outgoing-list" class="list"></ul>
-
-                    <p id="outgoing-empty" class="empty-note">
-                        You haven't sent any requests.
-                    </p>
-
+                    <p id="outgoing-empty" class="empty-note">You haven't sent any requests.</p>
                 </section>
 
-
-                <!-- My profile -->
                 <section id="panel-me" class="panel" hidden>
-
                     <div class="me-card">
-
                         <div id="me-avatar"></div>
-
                         <div>
                             <div id="me-username" class="me-name"></div>
-
-                            <div class="muted small">
-                                Your username can't be changed.
-                            </div>
+                            <div class="muted small">Your username can't be changed.</div>
                         </div>
-
                     </div>
 
                     <label class="field">
-
                         <span>
                             Bio
                             <span class="muted small">(optional, public)</span>
                         </span>
-
                         <textarea id="me-bio" rows="4" maxlength="160"
                             placeholder="Say a little about yourself"></textarea>
-
                     </label>
 
                     <div class="between">
-
-                        <span id="bio-count" class="muted small">
-                            0/160
-                        </span>
-
-                        <button id="btn-save-bio" class="btn primary small" type="button">
-                            Save
-                        </button>
-
+                        <span id="bio-count" class="muted small">0/160</span>
+                        <button id="btn-save-bio" class="btn primary small" type="button">Save</button>
                     </div>
 
                     <hr class="divider">
 
-                    <button id="btn-logout" class="btn block" type="button">
-                        Log out
-                    </button>
-
+                    <button id="btn-logout" class="btn block" type="button">Log out</button>
                 </section>
 
             </div>
 
-
-            <!-- Navigation -->
             <nav class="tabbar" aria-label="Sections">
-
                 <button class="tab active" type="button" data-tab="chats" aria-selected="true">
-
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                         <path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z" />
                     </svg>
-
                     <span>Chats</span>
-
                     <i id="badge-chats" class="tab-badge" hidden></i>
-
                 </button>
 
-
                 <button class="tab" type="button" data-tab="people" aria-selected="false">
-
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                         <circle cx="11" cy="11" r="6.5" />
                         <path d="m20 20-4.2-4.2" />
                     </svg>
-
                     <span>People</span>
-
                 </button>
 
-
                 <button class="tab" type="button" data-tab="requests" aria-selected="false">
-
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                         <path d="M4 6h16v12H4z" />
                         <path d="m4 7 8 6 8-6" />
                     </svg>
-
                     <span>Requests</span>
-
                     <i id="badge-requests" class="tab-badge" hidden></i>
-
                 </button>
 
-
                 <button class="tab" type="button" data-tab="me" aria-selected="false">
-
                     <svg viewBox="0 0 24 24" aria-hidden="true">
                         <circle cx="12" cy="8.5" r="3.5" />
                         <path d="M5 20c.8-3.6 3.4-5.5 7-5.5s6.2 1.9 7 5.5" />
                     </svg>
-
                     <span>Profile</span>
-
                 </button>
-
             </nav>
 
         </aside>
 
-
-        <!-- Main content -->
         <main id="main" class="main">
 
-            <!-- Empty state -->
             <div id="empty-state" class="empty">
-
                 <div class="empty-inner">
-
                     <h2>Select a conversation</h2>
-
-                    <p class="muted">
-                        Choose a chat, or search People to start a new one.
-                    </p>
-
+                    <p class="muted">Choose a chat, or search People to start a new one.</p>
                 </div>
-
             </div>
 
-
-            <!-- Chat view -->
             <section id="chat-view" class="chat" hidden>
-
                 <header class="chat-head">
-
                     <button id="btn-back-chat" class="icon-btn back" type="button" aria-label="Back">
-
                         <svg viewBox="0 0 24 24" aria-hidden="true">
                             <path d="m15 5-7 7 7 7" />
                         </svg>
-
                     </button>
 
                     <span id="chat-avatar"></span>
 
                     <div class="chat-head-text">
-
                         <div id="chat-title" class="chat-title"></div>
-
                         <div id="chat-sub" class="chat-sub"></div>
-
                     </div>
 
-                    <button id="btn-chat-info" class="btn small" type="button">
-                        Info
-                    </button>
-
+                    <button id="btn-chat-info" class="btn small" type="button">Info</button>
                 </header>
-
 
                 <div id="message-list" class="messages" aria-live="polite" aria-relevant="additions text"></div>
 
-
                 <form id="composer-form" class="composer">
-
                     <p id="composer-note" class="composer-note" hidden></p>
-
                     <div class="composer-row">
-
                         <textarea id="composer-input" rows="1" maxlength="2000" placeholder="Write a message"
                             aria-label="Message"></textarea>
-
                         <button id="btn-send" class="send" type="submit" aria-label="Send">
-
                             <svg viewBox="0 0 24 24" aria-hidden="true">
                                 <path d="M5 12h13M13 6l6 6-6 6" />
                             </svg>
-
                         </button>
-
                     </div>
-
                 </form>
-
             </section>
 
-
-            <!-- Profile view -->
             <section id="profile-view" class="profile" hidden>
-
                 <header class="chat-head">
-
                     <button id="btn-back-profile" class="icon-btn back" type="button" aria-label="Back">
-
                         <svg viewBox="0 0 24 24" aria-hidden="true">
                             <path d="m15 5-7 7 7 7" />
                         </svg>
-
                     </button>
-
                     <div class="chat-title">Profile</div>
-
                 </header>
-
                 <div id="profile-body" class="profile-body"></div>
-
             </section>
 
         </main>
-
     </div>
 
 
     <!-- ============ DIALOGS ============ -->
 
-
-    <!-- New group -->
     <dialog id="dlg-group">
-
         <form id="group-form" class="dlg-body" novalidate>
-
             <h3>New group</h3>
 
             <label class="field">
-
                 <span>Group name</span>
-
                 <input id="group-name" type="text" maxlength="50" autocomplete="off" required>
-
             </label>
 
-
             <div class="field">
-
                 <span>
                     Add members
-                    <span class="muted small">
-                        (people you already chat with)
-                    </span>
+                    <span class="muted small">(people you already chat with)</span>
                 </span>
-
                 <div id="group-contacts" class="checklist"></div>
-
             </div>
-
 
             <p id="group-error" class="error" role="alert"></p>
 
-
             <div class="dlg-actions">
-
-                <button class="btn" type="button" data-close>
-                    Cancel
-                </button>
-
-                <button id="btn-group-create" class="btn primary" type="submit">
-                    Create
-                </button>
-
+                <button class="btn" type="button" data-close>Cancel</button>
+                <button id="btn-group-create" class="btn primary" type="submit">Create</button>
             </div>
-
         </form>
-
     </dialog>
 
-
-    <!-- Group information -->
     <dialog id="dlg-group-info">
-
         <div class="dlg-body">
-
             <h3 id="info-title">Group</h3>
-
             <h4 class="section-label flush">Members</h4>
-
             <ul id="info-members" class="list plain"></ul>
 
-
             <div id="info-add-wrap" class="field" hidden>
-
                 <span>Add a member</span>
-
                 <div class="inline">
-
                     <select id="info-add-select" aria-label="Add a member"></select>
-
-                    <button id="btn-info-add" class="btn small primary" type="button">
-                        Add
-                    </button>
-
+                    <button id="btn-info-add" class="btn small primary" type="button">Add</button>
                 </div>
-
             </div>
-
 
             <p id="info-error" class="error" role="alert"></p>
 
-
             <div class="dlg-actions spread">
-
-                <button id="btn-leave-group" class="btn danger-text" type="button">
-                    Leave group
-                </button>
-
-                <button class="btn" type="button" data-close>
-                    Close
-                </button>
-
+                <button id="btn-leave-group" class="btn danger-text" type="button">Leave group</button>
+                <button class="btn" type="button" data-close>Close</button>
             </div>
-
         </div>
-
     </dialog>
 
-
-    <!-- Report user -->
     <dialog id="dlg-report">
-
         <form id="report-form" class="dlg-body" novalidate>
-
             <h3>
                 Report
                 <span id="report-target"></span>
             </h3>
 
-
             <label class="field">
-
                 <span>Reason</span>
-
                 <select id="report-reason">
-
                     <option value="spam">Spam</option>
                     <option value="harassment">Harassment</option>
                     <option value="impersonation">Impersonation</option>
                     <option value="inappropriate">Inappropriate content</option>
                     <option value="other">Other</option>
-
                 </select>
-
             </label>
 
-
             <label class="field">
-
                 <span>
                     Details
                     <span class="muted small">(optional)</span>
                 </span>
-
                 <textarea id="report-details" rows="3" maxlength="500"></textarea>
-
             </label>
-
 
             <p id="report-error" class="error" role="alert"></p>
 
-
             <div class="dlg-actions">
-
-                <button class="btn" type="button" data-close>
-                    Cancel
-                </button>
-
-                <button id="btn-report-submit" class="btn primary" type="submit">
-                    Submit report
-                </button>
-
+                <button class="btn" type="button" data-close>Cancel</button>
+                <button id="btn-report-submit" class="btn primary" type="submit">Submit report</button>
             </div>
-
         </form>
-
     </dialog>
 
-
-    <!-- Confirmation -->
     <dialog id="dlg-confirm">
-
         <form method="dialog" class="dlg-body">
-
             <h3 id="confirm-title"></h3>
-
             <p id="confirm-text" class="muted"></p>
-
             <div class="dlg-actions">
-
-                <button class="btn" value="cancel">
-                    Cancel
-                </button>
-
-                <button id="confirm-ok" class="btn primary" value="ok">
-                    OK
-                </button>
-
+                <button class="btn" value="cancel">Cancel</button>
+                <button id="confirm-ok" class="btn primary" value="ok">OK</button>
             </div>
-
         </form>
-
     </dialog>
 
-
-    <!-- Toast notifications -->
     <div id="toasts" class="toasts" aria-live="polite" aria-atomic="true"></div>
 
-
-    <!-- Firebase application -->
     <script type="module" src="script.js"></script>
 
 </body>
