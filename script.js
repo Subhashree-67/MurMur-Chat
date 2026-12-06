@@ -1,4 +1,3 @@
-
 'use strict';
 
 /* ============================================================
@@ -86,6 +85,10 @@ const state = {
     searchSeq: 0,
     sending: false
 };
+
+const pendingReads = new Set();
+let searchTimer = null;
+let reqTimer = null;
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -518,7 +521,23 @@ async function submitAuth(event) {
     }
 }
 
+/* FIX: write the offline status BEFORE signing out, while still authenticated. */
 async function logout() {
+    const uid = state.me?.id;
+
+    try {
+        clearTypingStatus();
+
+        if (uid) {
+            await set(ref(rtdb, `status/${uid}`), {
+                state: 'offline',
+                lastChanged: rtdbServerTimestamp()
+            });
+        }
+    } catch (error) {
+        console.error('Logout presence:', error);
+    }
+
     await signOut(auth);
 }
 
@@ -561,6 +580,8 @@ async function startApp(user) {
     } catch (error) {
         console.error('App startup:', error);
 
+        state.me = null;
+
         setAuthError(
             'Could not load your account. Check your database rules.'
         );
@@ -592,16 +613,11 @@ function clearListeners() {
 }
 
 function teardown() {
-    const oldUid = state.me?.id;
-
     clearListeners();
 
-    if (oldUid) {
-        set(ref(rtdb, `status/${oldUid}`), {
-            state: 'offline',
-            lastChanged: rtdbServerTimestamp()
-        }).catch(() => { });
-    }
+    clearTimeout(searchTimer);
+    clearTimeout(reqTimer);
+    pendingReads.clear();
 
     Object.assign(state, {
         me: null,
@@ -630,6 +646,7 @@ function teardown() {
         .forEach(node => node.replaceChildren());
 
     $('#search-input').value = '';
+    $('#search-results-wrap').hidden = true;
     document.title = 'Murmur';
 
     setAuthMode('login');
@@ -647,6 +664,8 @@ async function loadBlocks() {
 }
 
 async function loadRequests() {
+    if (!state.me) return;
+
     const me = state.me.id;
 
     const [incomingSnap, outgoingSnap] = await Promise.all([
@@ -663,6 +682,8 @@ async function loadRequests() {
         ))
     ]);
 
+    if (state.me?.id !== me) return;
+
     state.incoming = incomingSnap.docs
         .map(d => ({ id: d.id, ...d.data() }))
         .filter(r => !state.blocked.has(r.fromUid));
@@ -676,8 +697,20 @@ async function loadRequests() {
         ...state.outgoing.map(r => r.toUid)
     ]);
 
+    if (state.me?.id !== me) return;
+
     renderRequests();
     updateBadges();
+    refreshProfileView();
+}
+
+/* FIX: debounce so the two request listeners don't each re-run both queries. */
+function refreshRequests() {
+    clearTimeout(reqTimer);
+
+    reqTimer = setTimeout(() => {
+        if (state.me) loadRequests().catch(console.error);
+    }, 150);
 }
 
 function normalizeConversation(d, me) {
@@ -737,13 +770,9 @@ async function fetchMessages(convId, cursor = null) {
         'messages'
     );
 
-    const constraints = [
-        orderBy('createdAt', 'desc')
-    ];
+    const constraints = [orderBy('createdAt', 'desc')];
 
-    if (cursor) {
-        constraints.push(startAfter(cursor));
-    }
+    if (cursor) constraints.push(startAfter(cursor));
 
     constraints.push(limit(PAGE_SIZE + 1));
 
@@ -800,10 +829,7 @@ function renderMe() {
     $('#me-username').textContent = state.me.username;
 
     $('#me-avatar').replaceChildren(
-        avatar(state.me.username, {
-            size: 'lg',
-            online: true
-        })
+        avatar(state.me.username, { size: 'lg', online: true })
     );
 
     $('#me-bio').value = state.me.bio || '';
@@ -843,10 +869,7 @@ function renderConversations() {
                 }),
                 el('span', { class: 'row-main' },
                     el('span', { class: 'row-top' },
-                        el('span', {
-                            class: 'row-title',
-                            text: title
-                        }),
+                        el('span', { class: 'row-title', text: title }),
                         el('time', {
                             class: 'row-time',
                             text: conv.last_at
@@ -855,10 +878,7 @@ function renderConversations() {
                         })
                     ),
                     el('span', { class: 'row-bottom' },
-                        el('span', {
-                            class: 'row-sub',
-                            text: preview
-                        }),
+                        el('span', { class: 'row-sub', text: preview }),
                         conv.unread > 0
                             ? el('span', {
                                 class: 'badge',
@@ -883,14 +903,8 @@ function userRow(id, name, subtitle, online) {
         },
             avatar(name, { online }),
             el('span', { class: 'row-main' },
-                el('span', {
-                    class: 'row-title',
-                    text: name
-                }),
-                el('span', {
-                    class: 'row-sub',
-                    text: subtitle || ''
-                })
+                el('span', { class: 'row-title', text: name }),
+                el('span', { class: 'row-sub', text: subtitle || '' })
             )
         )
     );
@@ -902,14 +916,9 @@ function renderOnlineList() {
 
     const ids = [...state.online]
         .filter(id => id !== state.me.id)
-        .sort((a, b) =>
-            usernameOf(a).localeCompare(usernameOf(b))
-        );
+        .sort((a, b) => usernameOf(a).localeCompare(usernameOf(b)));
 
-    $('#online-count').textContent = ids.length
-        ? `(${ids.length})`
-        : '';
-
+    $('#online-count').textContent = ids.length ? `(${ids.length})` : '';
     $('#online-empty').hidden = ids.length > 0;
 
     ids.slice(0, 100).forEach(id => {
@@ -935,10 +944,7 @@ function renderRequests() {
                     text: name,
                     onclick: () => openProfile(request.fromUid)
                 }),
-                el('span', {
-                    class: 'row-sub',
-                    text: 'wants to message you'
-                })
+                el('span', { class: 'row-sub', text: 'wants to message you' })
             ),
             el('span', { class: 'row-actions' },
                 btn('Accept', 'small primary',
@@ -978,29 +984,19 @@ function renderRequests() {
 }
 
 function updateBadges() {
-    const unread = state.conversations.reduce(
-        (n, c) => n + c.unread,
-        0
-    );
-
+    const unread = state.conversations.reduce((n, c) => n + c.unread, 0);
     const requests = state.incoming.length;
 
     $('#badge-chats').hidden = unread === 0;
-    $('#badge-chats').textContent =
-        unread > 99 ? '99+' : String(unread);
+    $('#badge-chats').textContent = unread > 99 ? '99+' : String(unread);
 
     $('#badge-requests').hidden = requests === 0;
-    $('#badge-requests').textContent =
-        requests > 99 ? '99+' : String(requests);
+    $('#badge-requests').textContent = requests > 99 ? '99+' : String(requests);
 
-    document.title = unread > 0
-        ? `(${unread}) Murmur`
-        : 'Murmur';
+    document.title = unread > 0 ? `(${unread}) Murmur` : 'Murmur';
 }
 
 /* -------------------- User search -------------------- */
-
-let searchTimer = null;
 
 function onSearchInput() {
     clearTimeout(searchTimer);
@@ -1008,6 +1004,8 @@ function onSearchInput() {
 }
 
 async function runSearch() {
+    if (!state.me) return;
+
     const term = $('#search-input').value
         .replace(/[^A-Za-z0-9_]/g, '')
         .slice(0, 20)
@@ -1030,7 +1028,7 @@ async function runSearch() {
             limit(20)
         ));
 
-        if (seq !== state.searchSeq) return;
+        if (seq !== state.searchSeq || !state.me) return;
 
         const results = snap.docs
             .map(d => ({ id: d.id, ...d.data() }))
@@ -1055,7 +1053,7 @@ async function runSearch() {
 
     } catch (error) {
         console.error(error);
-        toast('Search failed. Check Firestore rules.', 'error');
+        if (state.me) toast('Search failed. Check Firestore rules.', 'error');
     }
 }
 
@@ -1079,10 +1077,7 @@ async function openConversation(id) {
     updateComposer();
 
     $('#message-list').replaceChildren(
-        el('p', {
-            class: 'empty-note',
-            text: 'Loading…'
-        })
+        el('p', { class: 'empty-note', text: 'Loading…' })
     );
 
     try {
@@ -1144,8 +1139,7 @@ function updateChatHeader() {
         })
     );
 
-    const typingNames = [...state.typingUsers]
-        .map(uid => usernameOf(uid));
+    const typingNames = [...state.typingUsers].map(uid => usernameOf(uid));
 
     if (typingNames.length === 1) {
         $('#chat-sub').textContent = isDM
@@ -1156,20 +1150,20 @@ function updateChatHeader() {
             `${typingNames.length} people are typing…`;
     } else {
         $('#chat-sub').textContent = isDM
-            ? (state.online.has(conv.other_user_id)
-                ? 'Online'
-                : 'Offline')
+            ? (state.online.has(conv.other_user_id) ? 'Online' : 'Offline')
             : `${conv.memberIds?.length || 0} members`;
     }
 
-    $('#btn-chat-info').textContent = isDM
-        ? 'Profile'
-        : 'Info';
+    $('#btn-chat-info').textContent = isDM ? 'Profile' : 'Info';
 }
 
 function updateComposer() {
     const conv = getConv(state.activeConvId);
-    if (!conv) return;
+
+    if (!conv) {
+        $('#btn-send').disabled = false;
+        return;
+    }
 
     const blocked = conv.type === 'dm' &&
         state.blocked.has(conv.other_user_id);
@@ -1210,6 +1204,11 @@ function renderMessages() {
         }));
     }
 
+    /* FIX: only show the Sent/Seen receipt on my most recent message. */
+    const lastMineId = [...bucket.items]
+        .reverse()
+        .find(m => m.sender_id === state.me.id)?.id;
+
     let lastDay = '';
     let lastSender = null;
     let lastTime = 0;
@@ -1245,19 +1244,11 @@ function renderMessages() {
         }
 
         row.append(el('div', { class: 'bubble' },
-            el('span', {
-                class: 'msg-text',
-                text: message.body
-            }),
-            el('time', {
-                class: 'msg-time',
-                text: fmtClock(date)
-            })
+            el('span', { class: 'msg-text', text: message.body }),
+            el('time', { class: 'msg-time', text: fmtClock(date) })
         ));
 
-        box.append(row);
-
-        if (mine) {
+        if (mine && message.id === lastMineId) {
             let receipt = 'Sent';
 
             if (conv.type === 'dm') {
@@ -1275,11 +1266,10 @@ function renderMessages() {
                 }
             }
 
-            row.append(el('span', {
-                class: 'msg-receipt',
-                text: receipt
-            }));
+            row.append(el('span', { class: 'msg-receipt', text: receipt }));
         }
+
+        box.append(row);
 
         lastSender = message.sender_id;
         lastTime = date.getTime();
@@ -1295,9 +1285,7 @@ async function loadOlder() {
     const id = state.activeConvId;
     const bucket = state.msgs.get(id);
 
-    if (!bucket?.items.length || !bucket.hasMore || !bucket.cursor) {
-        return;
-    }
+    if (!bucket?.items.length || !bucket.hasMore || !bucket.cursor) return;
 
     const box = $('#message-list');
     const oldHeight = box.scrollHeight;
@@ -1307,13 +1295,8 @@ async function loadOlder() {
 
         if (state.activeConvId !== id) return;
 
-        const existingIds = new Set(
-            bucket.items.map(m => m.id)
-        );
-
-        const olderRows = result.rows.filter(
-            m => !existingIds.has(m.id)
-        );
+        const existingIds = new Set(bucket.items.map(m => m.id));
+        const olderRows = result.rows.filter(m => !existingIds.has(m.id));
 
         olderRows.forEach(m => state.seen.add(m.id));
 
@@ -1335,34 +1318,29 @@ async function loadOlder() {
 
 /* -------------------- Read receipts -------------------- */
 
+/* FIX: pendingReads prevents duplicate writes while earlier ones are in flight. */
 async function markMessagesRead(convId) {
     const bucket = state.msgs.get(convId);
 
-    if (!bucket || state.activeConvId !== convId) return;
-
+    if (!bucket || !state.me || state.activeConvId !== convId) return;
     if (document.visibilityState !== 'visible') return;
 
     const unreadMessages = bucket.items.filter(message =>
         message.sender_id !== state.me.id &&
-        !message.readBy?.includes(state.me.id)
+        !message.readBy?.includes(state.me.id) &&
+        !pendingReads.has(message.id)
     );
 
     await Promise.all(unreadMessages.map(async message => {
+        pendingReads.add(message.id);
+
         try {
             await updateDoc(
-                doc(
-                    db,
-                    'conversations',
-                    convId,
-                    'messages',
-                    message.id
-                ),
-                {
-                    readBy: arrayUnion(state.me.id)
-                }
+                doc(db, 'conversations', convId, 'messages', message.id),
+                { readBy: arrayUnion(state.me.id) }
             );
-
         } catch (error) {
+            pendingReads.delete(message.id);
             console.error('Read receipt update:', error);
         }
     }));
@@ -1370,7 +1348,7 @@ async function markMessagesRead(convId) {
 
 async function markRead(convId) {
     const conv = getConv(convId);
-    if (!conv) return;
+    if (!conv || !state.me) return;
 
     conv.unread = 0;
 
@@ -1402,10 +1380,7 @@ async function sendMessage(event) {
     const body = cleanText(input.value, MAX_MESSAGE_LEN);
     if (!body) return;
 
-    if (
-        conv.type === 'dm' &&
-        state.blocked.has(conv.other_user_id)
-    ) {
+    if (conv.type === 'dm' && state.blocked.has(conv.other_user_id)) {
         return toast('You cannot message this user.', 'error');
     }
 
@@ -1432,19 +1407,14 @@ async function sendMessage(event) {
             const data = snap.data();
 
             if (!data.memberIds?.includes(state.me.id)) {
-                throw new Error(
-                    'You are no longer a member of this chat.'
-                );
+                throw new Error('You are no longer a member of this chat.');
             }
 
-            const unreadCounts = {
-                ...(data.unreadCounts || {})
-            };
+            const unreadCounts = { ...(data.unreadCounts || {}) };
 
             for (const uid of data.memberIds) {
                 if (uid !== state.me.id) {
-                    unreadCounts[uid] =
-                        (unreadCounts[uid] || 0) + 1;
+                    unreadCounts[uid] = (unreadCounts[uid] || 0) + 1;
                 }
             }
 
@@ -1476,14 +1446,14 @@ async function sendMessage(event) {
 
     } finally {
         state.sending = false;
+        $('#btn-send').disabled = false;
         updateComposer();
     }
 }
 
 function autosize(textarea) {
     textarea.style.height = 'auto';
-    textarea.style.height =
-        `${Math.min(textarea.scrollHeight, 140)}px`;
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 140)}px`;
 }
 
 /* -------------------- Live subscriptions -------------------- */
@@ -1513,6 +1483,17 @@ function subscribeRealtime() {
 
             if (state.me?.id !== me) return;
 
+            /* FIX: keep the open chat's unread counter at zero while it is visible. */
+            const open = getConv(state.activeConvId);
+
+            if (open && open.unread > 0 && document.visibilityState === 'visible') {
+                open.unread = 0;
+
+                updateDoc(doc(db, 'conversations', open.id), {
+                    [`unreadCounts.${me}`]: 0
+                }).catch(console.error);
+            }
+
             renderConversations();
             updateBadges();
 
@@ -1539,7 +1520,8 @@ function subscribeRealtime() {
             where('status', '==', 'pending'),
             limit(100)
         ),
-        () => loadRequests().catch(console.error)
+        () => refreshRequests(),
+        error => console.error('Incoming requests listener:', error)
     );
 
     const outgoingUnsub = onSnapshot(
@@ -1548,7 +1530,8 @@ function subscribeRealtime() {
             where('fromUid', '==', me),
             limit(100)
         ),
-        () => loadRequests().catch(console.error)
+        () => refreshRequests(),
+        error => console.error('Outgoing requests listener:', error)
     );
 
     state.unsubscribers.push(incomingUnsub, outgoingUnsub);
@@ -1582,9 +1565,7 @@ function subscribeMessages(convId) {
 
             const bucket = state.msgs.get(convId);
 
-            const previousIds = new Set(
-                bucket?.items.map(m => m.id) || []
-            );
+            const previousIds = new Set(bucket?.items.map(m => m.id) || []);
 
             const box = $('#message-list');
 
@@ -1613,8 +1594,7 @@ function subscribeMessages(convId) {
             renderMessages();
 
             const newOwnMessage = rows.some(m =>
-                !previousIds.has(m.id) &&
-                m.sender_id === state.me.id
+                !previousIds.has(m.id) && m.sender_id === state.me.id
             );
 
             if (nearBottom || newOwnMessage) {
@@ -1675,10 +1655,7 @@ async function setTypingStatus(isTyping) {
 
     if (!convId || !uid) return;
 
-    const typingRef = ref(
-        rtdb,
-        `typing/${convId}/${uid}`
-    );
+    const typingRef = ref(rtdb, `typing/${convId}/${uid}`);
 
     if (!isTyping) {
         if (state.typingTimer) {
@@ -1709,10 +1686,7 @@ async function setTypingStatus(isTyping) {
                 lastChanged: rtdbServerTimestamp()
             });
 
-            if (
-                state.activeConvId !== convId ||
-                state.me?.id !== uid
-            ) return;
+            if (state.activeConvId !== convId || state.me?.id !== uid) return;
 
             await set(typingRef, {
                 isTyping: true,
@@ -1742,14 +1716,10 @@ function subscribeTyping(convId) {
     const conv = getConv(convId);
     if (!conv) return;
 
-    const otherIds = (conv.memberIds || [])
-        .filter(uid => uid !== state.me.id);
+    const otherIds = (conv.memberIds || []).filter(uid => uid !== state.me.id);
 
     otherIds.forEach(uid => {
-        const typingRef = ref(
-            rtdb,
-            `typing/${convId}/${uid}`
-        );
+        const typingRef = ref(rtdb, `typing/${convId}/${uid}`);
 
         const unsub = onValue(
             typingRef,
@@ -1816,9 +1786,7 @@ function startPresence() {
 
             state.online = new Set(
                 Object.entries(data)
-                    .filter(([, value]) =>
-                        value?.state === 'online'
-                    )
+                    .filter(([, value]) => value?.state === 'online')
                     .map(([id]) => id)
             );
 
@@ -1842,21 +1810,14 @@ async function sendRequest(userId) {
     if (!userId || userId === state.me.id) return;
 
     if (state.blocked.has(userId)) {
-        return toast(
-            'Unblock this user before sending a request.',
-            'error'
-        );
+        return toast('Unblock this user before sending a request.', 'error');
     }
 
     const id = `${state.me.id}_${userId}`;
 
     try {
         const requestRef = doc(db, 'dmRequests', id);
-        const reverseRef = doc(
-            db,
-            'dmRequests',
-            `${userId}_${state.me.id}`
-        );
+        const reverseRef = doc(db, 'dmRequests', `${userId}_${state.me.id}`);
 
         await runTransaction(db, async transaction => {
             const [existing, reverse] = await Promise.all([
@@ -1864,17 +1825,11 @@ async function sendRequest(userId) {
                 transaction.get(reverseRef)
             ]);
 
-            if (
-                existing.exists() &&
-                existing.data().status === 'pending'
-            ) {
+            if (existing.exists() && existing.data().status === 'pending') {
                 throw new Error('You already sent a request.');
             }
 
-            if (
-                reverse.exists() &&
-                reverse.data().status === 'pending'
-            ) {
+            if (reverse.exists() && reverse.data().status === 'pending') {
                 throw new Error(
                     'This person has already requested to message you.'
                 );
@@ -1892,7 +1847,6 @@ async function sendRequest(userId) {
         toast('Request sent');
 
         await loadRequests();
-        refreshProfileView();
 
     } catch (error) {
         console.error(error);
@@ -1915,43 +1869,26 @@ async function respondRequest(requestId, accept) {
 
             const request = requestSnap.data();
 
-            if (
-                request.toUid !== state.me.id ||
-                request.status !== 'pending'
-            ) {
-                throw new Error(
-                    'This request is no longer available.'
-                );
+            if (request.toUid !== state.me.id || request.status !== 'pending') {
+                throw new Error('This request is no longer available.');
             }
 
             let conversationRef = null;
             let conversationData = null;
 
             if (accept) {
-                const members = [
-                    request.fromUid,
-                    request.toUid
-                ].sort();
+                const members = [request.fromUid, request.toUid].sort();
 
-                conversationId =
-                    `dm_${members[0]}_${members[1]}`;
+                conversationId = `dm_${members[0]}_${members[1]}`;
 
-                conversationRef = doc(
-                    db,
-                    'conversations',
-                    conversationId
-                );
+                conversationRef = doc(db, 'conversations', conversationId);
 
                 const existing = await transaction.get(conversationRef);
 
                 if (!existing.exists()) {
                     const [fromProfile, toProfile] = await Promise.all([
-                        transaction.get(
-                            doc(db, 'users', request.fromUid)
-                        ),
-                        transaction.get(
-                            doc(db, 'users', request.toUid)
-                        )
+                        transaction.get(doc(db, 'users', request.fromUid)),
+                        transaction.get(doc(db, 'users', request.toUid))
                     ]);
 
                     conversationData = {
@@ -1983,31 +1920,20 @@ async function respondRequest(requestId, accept) {
             });
 
             if (conversationData) {
-                transaction.set(
-                    conversationRef,
-                    conversationData
-                );
+                transaction.set(conversationRef, conversationData);
             }
         });
 
-        await Promise.all([
-            loadRequests(),
-            loadConversations()
-        ]);
+        await Promise.all([loadRequests(), loadConversations()]);
 
         if (accept && conversationId) {
             switchTab('chats');
             await openConversation(conversationId);
-        } else {
-            refreshProfileView();
         }
 
     } catch (error) {
         console.error(error);
-        toast(
-            error.message || 'Could not update request.',
-            'error'
-        );
+        toast(error.message || 'Could not update request.', 'error');
     }
 }
 
@@ -2024,10 +1950,7 @@ async function openProfile(userId) {
     renderConversations();
 
     $('#profile-body').replaceChildren(
-        el('p', {
-            class: 'empty-note',
-            text: 'Loading…'
-        })
+        el('p', { class: 'empty-note', text: 'Loading…' })
     );
 
     try {
@@ -2037,18 +1960,12 @@ async function openProfile(userId) {
 
         if (!snap.exists()) {
             $('#profile-body').replaceChildren(
-                el('p', {
-                    class: 'empty-note',
-                    text: 'User not found.'
-                })
+                el('p', { class: 'empty-note', text: 'User not found.' })
             );
             return;
         }
 
-        const profile = {
-            id: userId,
-            ...snap.data()
-        };
+        const profile = { id: userId, ...snap.data() };
 
         cacheProfile(profile);
         state.profileView = profile;
@@ -2062,7 +1979,7 @@ async function openProfile(userId) {
 }
 
 function refreshProfileView() {
-    if (state.activeProfileId && state.profileView) {
+    if (state.me && state.activeProfileId && state.profileView) {
         renderProfile(state.profileView);
     }
 }
@@ -2075,15 +1992,9 @@ function renderProfile(profile) {
     const online = isMe || state.online.has(profile.id);
 
     body.append(
-        avatar(profile.username, {
-            size: 'lg',
-            online
-        }),
+        avatar(profile.username, { size: 'lg', online }),
 
-        el('h2', {
-            class: 'profile-name',
-            text: profile.username
-        }),
+        el('h2', { class: 'profile-name', text: profile.username }),
 
         el('p', {
             class: 'profile-status',
@@ -2096,90 +2007,56 @@ function renderProfile(profile) {
         })
     );
 
-    const actions = el('div', {
-        class: 'profile-actions'
-    });
+    const actions = el('div', { class: 'profile-actions' });
 
     if (isMe) {
-        actions.append(btn(
-            'Edit profile',
-            'primary',
-            () => {
-                switchTab('me');
-                showEmpty();
-            }
-        ));
+        actions.append(btn('Edit profile', 'primary', () => {
+            switchTab('me');
+            showEmpty();
+        }));
 
     } else {
         const dm = findDM(profile.id);
 
-        const incoming = state.incoming.find(
-            r => r.fromUid === profile.id
-        );
+        const incoming = state.incoming.find(r => r.fromUid === profile.id);
 
         const outgoing = state.outgoing.find(
-            r => r.toUid === profile.id &&
-                r.status === 'pending'
+            r => r.toUid === profile.id && r.status === 'pending'
         );
 
         const blocked = state.blocked.has(profile.id);
 
         if (dm) {
-            actions.append(btn(
-                'Open chat',
-                'primary',
-                () => openConversation(dm.id)
-            ));
+            actions.append(btn('Open chat', 'primary', () => {
+                switchTab('chats');
+                openConversation(dm.id);
+            }));
 
         } else if (!blocked && incoming) {
             actions.append(
-                btn(
-                    'Accept request',
-                    'primary',
-                    () => respondRequest(incoming.id, true)
-                ),
-                btn(
-                    'Decline',
-                    '',
-                    () => respondRequest(incoming.id, false)
-                )
+                btn('Accept request', 'primary',
+                    () => respondRequest(incoming.id, true)),
+                btn('Decline', '',
+                    () => respondRequest(incoming.id, false))
             );
 
         } else if (!blocked && outgoing) {
-            actions.append(btn(
-                'Request sent',
-                '',
-                null,
-                true
-            ));
+            actions.append(btn('Request sent', '', null, true));
 
         } else if (!blocked) {
-            actions.append(btn(
-                'Send message request',
-                'primary',
-                () => sendRequest(profile.id)
-            ));
+            actions.append(btn('Send message request', 'primary',
+                () => sendRequest(profile.id)));
         }
 
         actions.append(
             blocked
-                ? btn(
-                    'Unblock',
-                    '',
-                    () => unblockUser(profile.id)
-                )
-                : btn(
-                    'Block',
-                    '',
-                    () => blockUser(profile.id, profile.username)
-                )
+                ? btn('Unblock', '', () => unblockUser(profile.id))
+                : btn('Block', '',
+                    () => blockUser(profile.id, profile.username))
         );
 
-        actions.append(btn(
-            'Report',
-            '',
-            () => openReport(profile.id, profile.username)
-        ));
+        actions.append(btn('Report', '',
+            () => openReport(profile.id, profile.username)));
     }
 
     body.append(actions);
@@ -2198,9 +2075,7 @@ async function blockUser(userId, username) {
     try {
         await setDoc(
             doc(db, 'users', state.me.id, 'blocked', userId),
-            {
-                createdAt: serverTimestamp()
-            }
+            { createdAt: serverTimestamp() }
         );
 
         state.blocked.add(userId);
@@ -2220,13 +2095,13 @@ async function blockUser(userId, username) {
 
 async function unblockUser(userId) {
     try {
-        await deleteDoc(
-            doc(db, 'users', state.me.id, 'blocked', userId)
-        );
+        await deleteDoc(doc(db, 'users', state.me.id, 'blocked', userId));
 
         state.blocked.delete(userId);
 
         toast('User unblocked');
+
+        await loadRequests();
 
         updateComposer();
         refreshProfileView();
@@ -2252,10 +2127,7 @@ async function submitReport(event) {
     event.preventDefault();
 
     const reason = $('#report-reason').value;
-    const details = cleanText(
-        $('#report-details').value,
-        500
-    );
+    const details = cleanText($('#report-details').value, 500);
 
     const submit = $('#btn-report-submit');
     submit.disabled = true;
@@ -2284,26 +2156,19 @@ async function submitReport(event) {
 }
 
 async function saveBio() {
-    const bio = cleanText(
-        $('#me-bio').value,
-        MAX_BIO_LEN
-    );
+    const bio = cleanText($('#me-bio').value, MAX_BIO_LEN);
 
     const button = $('#btn-save-bio');
     button.disabled = true;
 
     try {
-        await updateDoc(
-            doc(db, 'users', state.me.id),
-            { bio }
-        );
+        await updateDoc(doc(db, 'users', state.me.id), { bio });
 
         state.me.bio = bio;
         cacheProfile(state.me);
 
         $('#me-bio').value = bio;
-        $('#bio-count').textContent =
-            `${bio.length}/${MAX_BIO_LEN}`;
+        $('#bio-count').textContent = `${bio.length}/${MAX_BIO_LEN}`;
 
         toast('Profile saved');
 
@@ -2329,9 +2194,7 @@ function getContacts() {
             id: c.other_user_id,
             username: c.other_username
         }))
-        .sort((a, b) =>
-            a.username.localeCompare(b.username)
-        );
+        .sort((a, b) => a.username.localeCompare(b.username));
 }
 
 function openGroupDialog() {
@@ -2349,13 +2212,8 @@ function openGroupDialog() {
 
     contacts.forEach(contact => {
         box.append(el('label', { class: 'check' },
-            el('input', {
-                type: 'checkbox',
-                value: contact.id
-            }),
-            el('span', {
-                text: contact.username
-            })
+            el('input', { type: 'checkbox', value: contact.id }),
+            el('span', { text: contact.username })
         ));
     });
 
@@ -2369,32 +2227,24 @@ function openGroupDialog() {
 async function submitGroup(event) {
     event.preventDefault();
 
-    const name = cleanText(
-        $('#group-name').value,
-        50
-    );
+    const name = cleanText($('#group-name').value, 50);
 
     if (!name) {
-        $('#group-error').textContent =
-            'Please enter a group name.';
+        $('#group-error').textContent = 'Please enter a group name.';
         return;
     }
 
     const selected = $$('#group-contacts input:checked')
         .map(input => input.value);
 
-    const memberIds = [
-        ...new Set([state.me.id, ...selected])
-    ];
+    const memberIds = [...new Set([state.me.id, ...selected])];
 
     const button = $('#btn-group-create');
     button.disabled = true;
 
     try {
         const batch = writeBatch(db);
-        const groupRef = doc(
-            collection(db, 'conversations')
-        );
+        const groupRef = doc(collection(db, 'conversations'));
 
         const memberUsernames = {};
 
@@ -2411,9 +2261,7 @@ async function submitGroup(event) {
             memberUsernames,
             adminUid: state.me.id,
 
-            unreadCounts: Object.fromEntries(
-                memberIds.map(id => [id, 0])
-            ),
+            unreadCounts: Object.fromEntries(memberIds.map(id => [id, 0])),
 
             createdAt: serverTimestamp(),
             lastMessage: '',
@@ -2475,9 +2323,7 @@ function renderGroupInfo() {
 
         ul.append(el('li', { class: 'row' },
             avatar(name, {
-                online: isMe
-                    ? true
-                    : state.online.has(member.user_id)
+                online: isMe ? true : state.online.has(member.user_id)
             }),
 
             el('span', { class: 'row-main' },
@@ -2488,31 +2334,22 @@ function renderGroupInfo() {
             ),
 
             member.role === 'admin'
-                ? el('span', {
-                    class: 'tag',
-                    text: 'admin'
-                })
+                ? el('span', { class: 'tag', text: 'admin' })
                 : null
         ));
     }
 
     const memberIds = new Set(conv.memberIds || []);
 
-    const candidates = getContacts().filter(
-        c => !memberIds.has(c.id)
-    );
+    const candidates = getContacts().filter(c => !memberIds.has(c.id));
 
-    $('#info-add-wrap').hidden =
-        !(isAdmin && candidates.length);
+    $('#info-add-wrap').hidden = !(isAdmin && candidates.length);
 
     const select = $('#info-add-select');
 
     select.replaceChildren(
         ...candidates.map(c =>
-            el('option', {
-                value: c.id,
-                text: c.username
-            })
+            el('option', { value: c.id, text: c.username })
         )
     );
 }
@@ -2521,25 +2358,16 @@ async function addGroupMember() {
     const conv = getConv(state.activeConvId);
     const userId = $('#info-add-select').value;
 
-    if (
-        !conv ||
-        !userId ||
-        conv.adminUid !== state.me.id
-    ) {
-        return;
-    }
+    if (!conv || !userId || conv.adminUid !== state.me.id) return;
 
     try {
         await ensureProfiles([userId]);
 
-        await updateDoc(
-            doc(db, 'conversations', conv.id),
-            {
-                memberIds: arrayUnion(userId),
-                [`memberUsernames.${userId}`]: usernameOf(userId),
-                [`unreadCounts.${userId}`]: 0
-            }
-        );
+        await updateDoc(doc(db, 'conversations', conv.id), {
+            memberIds: arrayUnion(userId),
+            [`memberUsernames.${userId}`]: usernameOf(userId),
+            [`unreadCounts.${userId}`]: 0
+        });
 
         await loadConversations();
         await loadGroupMembers(conv.id);
@@ -2551,8 +2379,7 @@ async function addGroupMember() {
 
     } catch (error) {
         console.error(error);
-        $('#info-error').textContent =
-            'Could not add this member.';
+        $('#info-error').textContent = 'Could not add this member.';
     }
 }
 
@@ -2576,12 +2403,9 @@ async function leaveGroup() {
     if (!ok) return;
 
     try {
-        await updateDoc(
-            doc(db, 'conversations', conv.id),
-            {
-                memberIds: arrayRemove(state.me.id)
-            }
-        );
+        await updateDoc(doc(db, 'conversations', conv.id), {
+            memberIds: arrayRemove(state.me.id)
+        });
 
         $('#dlg-group-info').close();
 
@@ -2594,87 +2418,46 @@ async function leaveGroup() {
 
     } catch (error) {
         console.error(error);
-        $('#info-error').textContent =
-            'Could not leave the group.';
+        $('#info-error').textContent = 'Could not leave the group.';
     }
 }
 
 /* -------------------- Event wiring -------------------- */
 
 function bindUI() {
-    $('#tab-login').addEventListener(
-        'click',
-        () => setAuthMode('login')
-    );
+    $('#tab-login').addEventListener('click', () => setAuthMode('login'));
+    $('#tab-register').addEventListener('click', () => setAuthMode('register'));
 
-    $('#tab-register').addEventListener(
-        'click',
-        () => setAuthMode('register')
-    );
-
-    $('#auth-form').addEventListener(
-        'submit',
-        submitAuth
-    );
+    $('#auth-form').addEventListener('submit', submitAuth);
 
     $$('.tab').forEach(button => {
-        button.addEventListener('click', () => {
-            switchTab(button.dataset.tab);
-        });
+        button.addEventListener('click', () => switchTab(button.dataset.tab));
     });
 
-    $('#btn-new-group').addEventListener(
-        'click',
-        openGroupDialog
-    );
+    $('#btn-new-group').addEventListener('click', openGroupDialog);
 
-    $('#search-input').addEventListener(
-        'input',
-        onSearchInput
-    );
+    $('#search-input').addEventListener('input', onSearchInput);
 
     $('#me-bio').addEventListener('input', event => {
         $('#bio-count').textContent =
             `${event.target.value.length}/${MAX_BIO_LEN}`;
     });
 
-    $('#btn-save-bio').addEventListener(
-        'click',
-        saveBio
-    );
+    $('#btn-save-bio').addEventListener('click', saveBio);
+    $('#btn-logout').addEventListener('click', logout);
 
-    $('#btn-logout').addEventListener(
-        'click',
-        logout
-    );
+    $('#btn-back-chat').addEventListener('click', showEmpty);
+    $('#btn-back-profile').addEventListener('click', showEmpty);
 
-    $('#btn-back-chat').addEventListener(
-        'click',
-        showEmpty
-    );
+    $('#btn-chat-info').addEventListener('click', openGroupInfo);
 
-    $('#btn-back-profile').addEventListener(
-        'click',
-        showEmpty
-    );
-
-    $('#btn-chat-info').addEventListener(
-        'click',
-        openGroupInfo
-    );
-
-    $('#composer-form').addEventListener(
-        'submit',
-        sendMessage
-    );
+    $('#composer-form').addEventListener('submit', sendMessage);
 
     const input = $('#composer-input');
 
     input.addEventListener('input', () => {
         autosize(input);
-
-        const hasText = input.value.trim().length > 0;
-        setTypingStatus(hasText);
+        setTypingStatus(input.value.trim().length > 0);
     });
 
     input.addEventListener('keydown', event => {
@@ -2689,31 +2472,14 @@ function bindUI() {
         }
     });
 
-    $('#group-form').addEventListener(
-        'submit',
-        submitGroup
-    );
-
-    $('#btn-info-add').addEventListener(
-        'click',
-        addGroupMember
-    );
-
-    $('#btn-leave-group').addEventListener(
-        'click',
-        leaveGroup
-    );
-
-    $('#report-form').addEventListener(
-        'submit',
-        submitReport
-    );
+    $('#group-form').addEventListener('submit', submitGroup);
+    $('#btn-info-add').addEventListener('click', addGroupMember);
+    $('#btn-leave-group').addEventListener('click', leaveGroup);
+    $('#report-form').addEventListener('submit', submitReport);
 
     $$('dialog').forEach(dialog => {
         dialog.addEventListener('click', event => {
-            if (event.target === dialog) {
-                dialog.close();
-            }
+            if (event.target === dialog) dialog.close();
         });
     });
 
@@ -2725,7 +2491,7 @@ function bindUI() {
 
     document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
-            if (state.activeConvId) {
+            if (state.me && state.activeConvId) {
                 markRead(state.activeConvId);
             }
         } else {
@@ -2742,7 +2508,7 @@ function bindUI() {
 
 /* -------------------- Init -------------------- */
 
-async function init() {
+function init() {
     bindUI();
     setAuthMode('login');
 
