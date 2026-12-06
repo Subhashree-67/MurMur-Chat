@@ -2,9 +2,11 @@
 
 /* ============================================================
    MURMUR — Firebase client
-   Firestore: profiles, requests, conversations, messages
+   Firestore: profiles, requests, conversations, messages, media
    Realtime Database: online presence, typing indicators
-   Features: read receipts, groups, blocking, reporting
+   Features: read receipts, groups, blocking, reporting,
+             replies, voice messages, images/files,
+             profile photos, per-chat customization
    ============================================================ */
 
 import { initializeApp } from
@@ -51,6 +53,35 @@ const MAX_BIO_LEN = 160;
 const USERNAME_RE = /^[A-Za-z0-9_]{3,20}$/;
 const TYPING_TIMEOUT = 1800;
 
+/* Media is stored inside Firestore (no Firebase Storage needed).
+   A Firestore document is capped at 1 MiB, and base64 adds ~33 %,
+   so the raw limit is 650 KB (~887 000 base64 characters). */
+const MAX_MEDIA_BYTES = 650 * 1024;
+const MAX_MEDIA_CHARS = 900000;
+const MAX_VOICE_SECONDS = 60;
+const MAX_PHOTO_CHARS = 50000;
+
+const DEFAULT_ACCENT = '#24262b';
+
+const ACCENTS = [
+    { id: '#24262b', label: 'Charcoal' },
+    { id: '#2563eb', label: 'Blue' },
+    { id: '#0f766e', label: 'Teal' },
+    { id: '#15803d', label: 'Green' },
+    { id: '#7c3aed', label: 'Purple' },
+    { id: '#be123c', label: 'Rose' },
+    { id: '#c2410c', label: 'Orange' }
+];
+
+const WALLPAPERS = [
+    { id: 'none', label: 'Plain' },
+    { id: 'paper', label: 'Paper' },
+    { id: 'mist', label: 'Mist' },
+    { id: 'sand', label: 'Sand' },
+    { id: 'dots', label: 'Dots' },
+    { id: 'night', label: 'Night' }
+];
+
 /* -------------------- State -------------------- */
 
 const state = {
@@ -64,6 +95,7 @@ const state = {
     incoming: [],
     outgoing: [],
     online: new Set(),
+    chatSettings: new Map(),
 
     activeConvId: null,
     activeProfileId: null,
@@ -81,6 +113,9 @@ const state = {
     typingUsers: new Set(),
     typingActive: false,
 
+    replyTo: null,
+    pending: null,
+
     reportTarget: null,
     searchSeq: 0,
     sending: false
@@ -89,6 +124,12 @@ const state = {
 const pendingReads = new Set();
 let searchTimer = null;
 let reqTimer = null;
+
+/* media caches (object URLs live only in this session) */
+const mediaPromises = new Map();
+const mediaUrls = new Map();
+const audioEls = new Map();
+let attachThumbUrl = null;
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -115,9 +156,27 @@ function el(tag, props = {}, ...children) {
     return node;
 }
 
+function svgIcon(d) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+
+    return svg;
+}
+
+const ICON_REPLY = 'M9 14 4 9l5-5M4 9h11a5 5 0 0 1 5 5v2';
+const ICON_PLAY = 'M8 5v14l11-7z';
+const ICON_FILE = 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5';
+
+/* Keeps line breaks (\n) but strips other control and invisible characters. */
 function cleanText(value, max) {
     return String(value ?? '')
-        .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+        .replace(/[\u0000-\u0009\u000B-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
         .normalize('NFC')
         .trim()
         .slice(0, max);
@@ -218,6 +277,18 @@ function fmtListTime(value) {
     });
 }
 
+function fmtSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function fmtDuration(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
 function toast(message, type = 'info') {
     const target = $('#toasts');
     if (!target) return;
@@ -232,10 +303,23 @@ function toast(message, type = 'info') {
 }
 
 function avatar(name, opts = {}) {
+    const photo = opts.photo ??
+        (opts.uid ? state.profiles.get(opts.uid)?.photo : '');
+
     const node = el('span', {
         class: `avatar${opts.size === 'lg' ? ' lg' : ''}`,
         'aria-hidden': 'true'
-    }, opts.group ? '#' : (name || '?').charAt(0).toUpperCase());
+    });
+
+    if (
+        !opts.group &&
+        typeof photo === 'string' &&
+        photo.startsWith('data:image/')
+    ) {
+        node.append(el('img', { src: photo, alt: '' }));
+    } else {
+        node.append(opts.group ? '#' : (name || '?').charAt(0).toUpperCase());
+    }
 
     if (opts.online !== undefined && opts.online !== null) {
         node.append(el('i', {
@@ -282,6 +366,163 @@ function confirmDialog({
     });
 }
 
+/* -------------------- Binary helpers -------------------- */
+
+function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+
+        reader.onload = () => {
+            const result = String(reader.result);
+            resolve(result.slice(result.indexOf(',') + 1));
+        };
+
+        reader.onerror = () => reject(reader.error || new Error('Read failed'));
+        reader.readAsDataURL(blob);
+    });
+}
+
+function base64ToBlob(base64, mime) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+
+    return new Blob([bytes], { type: mime || 'application/octet-stream' });
+}
+
+function loadImageFromFile(file) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+
+        img.onload = () => {
+            URL.revokeObjectURL(url);
+            resolve(img);
+        };
+
+        img.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error('Unsupported image'));
+        };
+
+        img.src = url;
+    });
+}
+
+function canvasToBlob(canvas, type, quality) {
+    return new Promise(resolve => canvas.toBlob(resolve, type, quality));
+}
+
+async function compressImage(file) {
+    const img = await loadImageFromFile(file);
+
+    let maxDim = 1280;
+    let quality = 0.82;
+
+    for (let attempt = 0; attempt < 7; attempt++) {
+        const scale = Math.min(
+            1,
+            maxDim / Math.max(img.naturalWidth, img.naturalHeight)
+        );
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        const blob = await canvasToBlob(canvas, 'image/jpeg', quality);
+
+        if (blob && blob.size <= MAX_MEDIA_BYTES) return blob;
+
+        maxDim = Math.round(maxDim * 0.8);
+        quality = Math.max(0.5, quality - 0.07);
+    }
+
+    throw new Error('TOO_BIG');
+}
+
+async function makeAvatarData(file) {
+    const img = await loadImageFromFile(file);
+
+    const size = 160;
+    const side = Math.min(img.naturalWidth, img.naturalHeight);
+    const sx = (img.naturalWidth - side) / 2;
+    const sy = (img.naturalHeight - side) / 2;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, size, size);
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+
+    let quality = 0.85;
+    let url = canvas.toDataURL('image/jpeg', quality);
+
+    while (url.length > MAX_PHOTO_CHARS && quality > 0.3) {
+        quality -= 0.1;
+        url = canvas.toDataURL('image/jpeg', quality);
+    }
+
+    if (url.length > MAX_PHOTO_CHARS) throw new Error('TOO_BIG');
+
+    return url;
+}
+
+/* -------------------- Media loading / caching -------------------- */
+
+function attachMedia(convId, msgId, mime) {
+    const key = `${convId}/${msgId}`;
+
+    if (!mediaPromises.has(key)) {
+        mediaPromises.set(key, (async () => {
+            const snap = await getDoc(
+                doc(db, 'conversations', convId, 'media', msgId)
+            );
+
+            if (!snap.exists()) throw new Error('Media missing');
+
+            const blob = base64ToBlob(snap.data().data, mime);
+            const url = URL.createObjectURL(blob);
+
+            mediaUrls.set(key, url);
+            return url;
+        })().catch(error => {
+            mediaPromises.delete(key);
+            throw error;
+        }));
+    }
+
+    return mediaPromises.get(key);
+}
+
+function primeMedia(key, blob) {
+    const url = URL.createObjectURL(blob);
+    mediaUrls.set(key, url);
+    mediaPromises.set(key, Promise.resolve(url));
+}
+
+function clearMediaCaches() {
+    audioEls.forEach(audio => {
+        try { audio.pause(); } catch { /* ignore */ }
+    });
+
+    audioEls.clear();
+
+    mediaUrls.forEach(url => URL.revokeObjectURL(url));
+    mediaUrls.clear();
+    mediaPromises.clear();
+}
+
 /* -------------------- Screens -------------------- */
 
 function showAuth() {
@@ -313,6 +554,7 @@ function showView(name) {
 
 function showEmpty() {
     stopMessageListener();
+    resetComposerState();
 
     state.activeConvId = null;
     state.activeProfileId = null;
@@ -521,7 +763,7 @@ async function submitAuth(event) {
     }
 }
 
-/* FIX: write the offline status BEFORE signing out, while still authenticated. */
+/* Write the offline status BEFORE signing out, while still authenticated. */
 async function logout() {
     const uid = state.me?.id;
 
@@ -564,6 +806,7 @@ async function startApp(user) {
         renderMe();
 
         await loadBlocks();
+        await loadChatSettings();
         await loadRequests();
         await loadConversations();
 
@@ -614,6 +857,8 @@ function clearListeners() {
 
 function teardown() {
     clearListeners();
+    resetComposerState();
+    clearMediaCaches();
 
     clearTimeout(searchTimer);
     clearTimeout(reqTimer);
@@ -630,6 +875,7 @@ function teardown() {
         incoming: [],
         outgoing: [],
         online: new Set(),
+        chatSettings: new Map(),
         activeConvId: null,
         activeProfileId: null,
         profileView: null,
@@ -638,6 +884,8 @@ function teardown() {
         typingUsers: new Set(),
         typingTimer: null,
         typingActive: false,
+        replyTo: null,
+        pending: null,
         reportTarget: null,
         sending: false
     });
@@ -653,7 +901,7 @@ function teardown() {
     showAuth();
 }
 
-/* -------------------- Blocks and requests -------------------- */
+/* -------------------- Blocks, settings and requests -------------------- */
 
 async function loadBlocks() {
     const snap = await getDocs(
@@ -661,6 +909,20 @@ async function loadBlocks() {
     );
 
     state.blocked = new Set(snap.docs.map(d => d.id));
+}
+
+/* Non-fatal: the app still works if the new rules are not published yet. */
+async function loadChatSettings() {
+    try {
+        const snap = await getDocs(
+            collection(db, 'users', state.me.id, 'chatSettings')
+        );
+
+        state.chatSettings = new Map(snap.docs.map(d => [d.id, d.data()]));
+    } catch (error) {
+        console.error('Chat settings:', error);
+        state.chatSettings = new Map();
+    }
 }
 
 async function loadRequests() {
@@ -704,7 +966,7 @@ async function loadRequests() {
     refreshProfileView();
 }
 
-/* FIX: debounce so the two request listeners don't each re-run both queries. */
+/* Debounce so the two request listeners don't each re-run both queries. */
 function refreshRequests() {
     clearTimeout(reqTimer);
 
@@ -762,6 +1024,23 @@ async function loadConversations() {
 
 /* -------------------- Messages and pagination -------------------- */
 
+function mapMessage(id, data, convId) {
+    return {
+        id,
+        conversation_id: convId,
+        sender_id: data.senderId,
+        body: data.body || '',
+        created_at: data.createdAt,
+        readBy: Array.isArray(data.readBy) ? data.readBy : [],
+        replyTo: data.replyTo && typeof data.replyTo === 'object'
+            ? data.replyTo
+            : null,
+        attachment: data.attachment && typeof data.attachment === 'object'
+            ? data.attachment
+            : null
+    };
+}
+
 async function fetchMessages(convId, cursor = null) {
     const messagesRef = collection(
         db,
@@ -786,20 +1065,13 @@ async function fetchMessages(convId, cursor = null) {
         : null;
 
     const rows = pageDocs
-        .map(d => ({ id: d.id, ...d.data() }))
+        .map(d => mapMessage(d.id, d.data(), convId))
         .reverse();
 
-    await ensureProfiles(rows.map(m => m.senderId));
+    await ensureProfiles(rows.map(m => m.sender_id));
 
     return {
-        rows: rows.map(m => ({
-            id: m.id,
-            conversation_id: convId,
-            sender_id: m.senderId,
-            body: m.body,
-            created_at: m.createdAt,
-            readBy: Array.isArray(m.readBy) ? m.readBy : []
-        })),
+        rows,
         hasMore,
         cursor: nextCursor
     };
@@ -829,8 +1101,14 @@ function renderMe() {
     $('#me-username').textContent = state.me.username;
 
     $('#me-avatar').replaceChildren(
-        avatar(state.me.username, { size: 'lg', online: true })
+        avatar(state.me.username, {
+            size: 'lg',
+            online: true,
+            photo: state.me.photo
+        })
     );
+
+    $('#btn-remove-photo').hidden = !state.me.photo;
 
     $('#me-bio').value = state.me.bio || '';
     $('#bio-count').textContent =
@@ -863,6 +1141,7 @@ function renderConversations() {
             },
                 avatar(title, {
                     group: !isDM,
+                    uid: isDM ? conv.other_user_id : null,
                     online: isDM
                         ? state.online.has(conv.other_user_id)
                         : null
@@ -901,7 +1180,7 @@ function userRow(id, name, subtitle, online) {
             type: 'button',
             onclick: () => openProfile(id)
         },
-            avatar(name, { online }),
+            avatar(name, { online, uid: id }),
             el('span', { class: 'row-main' },
                 el('span', { class: 'row-title', text: name }),
                 el('span', { class: 'row-sub', text: subtitle || '' })
@@ -936,7 +1215,7 @@ function renderRequests() {
         const name = usernameOf(request.fromUid);
 
         incoming.append(el('li', { class: 'row' },
-            avatar(name),
+            avatar(name, { uid: request.fromUid }),
             el('span', { class: 'row-main' },
                 el('button', {
                     class: 'link',
@@ -964,7 +1243,7 @@ function renderRequests() {
         const name = usernameOf(request.toUid);
 
         outgoing.append(el('li', { class: 'row' },
-            avatar(name),
+            avatar(name, { uid: request.toUid }),
             el('span', { class: 'row-main' },
                 el('button', {
                     class: 'link',
@@ -1057,6 +1336,114 @@ async function runSearch() {
     }
 }
 
+/* -------------------- Chat customization -------------------- */
+
+function settingsFor(convId) {
+    const s = state.chatSettings.get(convId) || {};
+
+    return {
+        accent: ACCENTS.some(a => a.id === s.accent) ? s.accent : DEFAULT_ACCENT,
+        wallpaper: WALLPAPERS.some(w => w.id === s.wallpaper) ? s.wallpaper : 'none'
+    };
+}
+
+function applyChatSettings() {
+    const view = $('#chat-view');
+    const list = $('#message-list');
+
+    if (!state.activeConvId) {
+        view.style.removeProperty('--mine');
+        list.removeAttribute('data-wallpaper');
+        return;
+    }
+
+    const s = settingsFor(state.activeConvId);
+
+    view.style.setProperty('--mine', s.accent);
+
+    if (s.wallpaper === 'none') list.removeAttribute('data-wallpaper');
+    else list.setAttribute('data-wallpaper', s.wallpaper);
+}
+
+function renderStyleDialog() {
+    if (!state.activeConvId) return;
+
+    const s = settingsFor(state.activeConvId);
+
+    $('#style-accents').replaceChildren(...ACCENTS.map(a =>
+        el('button', {
+            class: 'swatch',
+            type: 'button',
+            style: `--c:${a.id}`,
+            title: a.label,
+            'aria-label': a.label,
+            'aria-pressed': String(s.accent === a.id),
+            onclick: () => saveChatSettings({ accent: a.id })
+        })
+    ));
+
+    $('#style-wallpapers').replaceChildren(...WALLPAPERS.map(w => {
+        const tile = el('button', {
+            class: 'wp',
+            type: 'button',
+            text: w.label,
+            'aria-pressed': String(s.wallpaper === w.id),
+            onclick: () => saveChatSettings({ wallpaper: w.id })
+        });
+
+        if (w.id !== 'none') tile.setAttribute('data-wallpaper', w.id);
+
+        return tile;
+    }));
+}
+
+function openStyleDialog() {
+    if (!state.activeConvId) return;
+
+    renderStyleDialog();
+    $('#dlg-style').showModal();
+}
+
+async function saveChatSettings(patch) {
+    const id = state.activeConvId;
+    if (!id || !state.me) return;
+
+    const next = { ...settingsFor(id), ...patch };
+
+    state.chatSettings.set(id, next);
+
+    applyChatSettings();
+    renderStyleDialog();
+
+    try {
+        await setDoc(doc(db, 'users', state.me.id, 'chatSettings', id), {
+            accent: next.accent,
+            wallpaper: next.wallpaper,
+            updatedAt: serverTimestamp()
+        });
+    } catch (error) {
+        console.error(error);
+        toast('Could not save chat style.', 'error');
+    }
+}
+
+async function resetChatSettings() {
+    const id = state.activeConvId;
+    if (!id || !state.me) return;
+
+    state.chatSettings.delete(id);
+
+    applyChatSettings();
+    renderStyleDialog();
+
+    try {
+        await deleteDoc(doc(db, 'users', state.me.id, 'chatSettings', id));
+    } catch (error) {
+        console.error(error);
+        toast('Could not reset chat style.', 'error');
+    }
+}
+
 /* -------------------- Conversation view -------------------- */
 
 async function openConversation(id) {
@@ -1064,6 +1451,7 @@ async function openConversation(id) {
     if (!conv) return;
 
     stopMessageListener();
+    resetComposerState();
 
     state.activeConvId = id;
     state.activeProfileId = null;
@@ -1073,6 +1461,7 @@ async function openConversation(id) {
 
     showView('chat');
     renderConversations();
+    applyChatSettings();
     updateChatHeader();
     updateComposer();
 
@@ -1133,6 +1522,7 @@ function updateChatHeader() {
     $('#chat-avatar').replaceChildren(
         avatar(title, {
             group: !isDM,
+            uid: isDM ? conv.other_user_id : null,
             online: isDM
                 ? state.online.has(conv.other_user_id)
                 : null
@@ -1177,6 +1567,194 @@ function updateComposer() {
 
     $('#composer-input').disabled = blocked;
     $('#btn-send').disabled = blocked;
+    $('#btn-attach').disabled = blocked;
+    $('#btn-mic').disabled = blocked;
+}
+
+/* ----- message helpers ----- */
+
+function attachmentLabel(att) {
+    if (att.kind === 'voice') return 'Voice message';
+    if (att.kind === 'image') return 'Photo';
+    return String(att.name || 'File');
+}
+
+function previewOf(message) {
+    const text = (message.body || '').replace(/\s+/g, ' ').trim();
+
+    if (text) return text.slice(0, 100);
+    if (message.attachment) return attachmentLabel(message.attachment).slice(0, 100);
+
+    return 'Message';
+}
+
+function renderQuote(reply) {
+    const who = reply.senderId === state.me.id
+        ? 'You'
+        : usernameOf(reply.senderId);
+
+    return el('button', {
+        class: 'quote',
+        type: 'button',
+        onclick: () => jumpToMessage(reply.id)
+    },
+        el('span', { class: 'quote-name', text: who }),
+        el('span', { class: 'quote-text', text: String(reply.preview || '') })
+    );
+}
+
+function jumpToMessage(id) {
+    const node = $(`#message-list [data-id="${CSS.escape(String(id))}"]`);
+
+    if (!node) {
+        toast('The original message is not loaded.');
+        return;
+    }
+
+    node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    node.classList.add('flash');
+    setTimeout(() => node.classList.remove('flash'), 1400);
+}
+
+function openViewer(url, name) {
+    $('#viewer-img').src = url;
+    $('#viewer-img').alt = name || 'Image';
+
+    const link = $('#viewer-dl');
+    link.href = url;
+    link.setAttribute('download', name || 'image.jpg');
+
+    $('#dlg-image').showModal();
+}
+
+function renderAttachment(convId, message) {
+    const att = message.attachment;
+    const key = `${convId}/${message.id}`;
+    const mime = typeof att.mime === 'string' ? att.mime : '';
+
+    if (att.kind === 'image') {
+        const img = el('img', { alt: String(att.name || 'Image') });
+        const holder = el('button', {
+            class: 'att-image',
+            type: 'button',
+            'aria-label': 'Open image'
+        }, img);
+
+        const show = url => {
+            img.src = url;
+            holder.classList.add('loaded');
+            holder.onclick = () => openViewer(url, String(att.name || 'image.jpg'));
+        };
+
+        img.addEventListener('load', () => {
+            const box = $('#message-list');
+
+            if (box.scrollHeight - box.scrollTop - box.clientHeight < 420) {
+                scrollToBottom();
+            }
+        });
+
+        const imageMime = mime.startsWith('image/') ? mime : 'image/jpeg';
+
+        if (mediaUrls.has(key)) {
+            show(mediaUrls.get(key));
+        } else {
+            attachMedia(convId, message.id, imageMime)
+                .then(show)
+                .catch(() => {
+                    holder.replaceChildren(
+                        el('span', { class: 'att-fail', text: 'Image unavailable' })
+                    );
+                });
+        }
+
+        return holder;
+    }
+
+    if (att.kind === 'voice') {
+        const wrap = el('div', { class: 'att-voice' });
+
+        if (audioEls.has(key)) {
+            wrap.append(audioEls.get(key));
+            return wrap;
+        }
+
+        const label = `Voice message · ${fmtDuration(att.duration)}`;
+
+        const play = el('button', {
+            class: 'att-voice-btn',
+            type: 'button'
+        }, svgIcon(ICON_PLAY), el('span', { text: label }));
+
+        play.addEventListener('click', async () => {
+            play.disabled = true;
+
+            try {
+                const url = await attachMedia(convId, message.id, mime || 'audio/webm');
+
+                const audio = el('audio', {
+                    controls: true,
+                    preload: 'auto',
+                    src: url
+                });
+
+                audioEls.set(key, audio);
+                wrap.replaceChildren(audio);
+
+                audio.play().catch(() => { /* user can press play */ });
+
+            } catch (error) {
+                console.error(error);
+                play.disabled = false;
+                toast('Could not load the voice message.', 'error');
+            }
+        });
+
+        wrap.append(play);
+        return wrap;
+    }
+
+    /* generic file */
+    const fileBtn = el('button', {
+        class: 'att-file',
+        type: 'button'
+    },
+        svgIcon(ICON_FILE),
+        el('span', { class: 'att-file-text' },
+            el('span', { class: 'att-file-name', text: String(att.name || 'File') }),
+            el('span', { class: 'att-file-size', text: fmtSize(att.size) })
+        )
+    );
+
+    fileBtn.addEventListener('click', async () => {
+        fileBtn.disabled = true;
+
+        try {
+            const url = await attachMedia(
+                convId,
+                message.id,
+                mime || 'application/octet-stream'
+            );
+
+            const link = el('a', {
+                href: url,
+                download: String(att.name || 'file')
+            });
+
+            document.body.append(link);
+            link.click();
+            link.remove();
+
+        } catch (error) {
+            console.error(error);
+            toast('Could not download the file.', 'error');
+
+        } finally {
+            fileBtn.disabled = false;
+        }
+    });
+
+    return fileBtn;
 }
 
 function renderMessages() {
@@ -1204,7 +1782,7 @@ function renderMessages() {
         }));
     }
 
-    /* FIX: only show the Sent/Seen receipt on my most recent message. */
+    /* Only show the Sent/Seen receipt on my most recent message. */
     const lastMineId = [...bucket.items]
         .reverse()
         .find(m => m.sender_id === state.me.id)?.id;
@@ -1233,7 +1811,8 @@ function renderMessages() {
             date.getTime() - lastTime < 300000;
 
         const row = el('div', {
-            class: `msg ${mine ? 'mine' : 'theirs'}${grouped ? ' grouped' : ''}`
+            class: `msg ${mine ? 'mine' : 'theirs'}${grouped ? ' grouped' : ''}`,
+            'data-id': message.id
         });
 
         if (!mine && conv.type === 'group' && !grouped) {
@@ -1243,9 +1822,32 @@ function renderMessages() {
             }));
         }
 
-        row.append(el('div', { class: 'bubble' },
-            el('span', { class: 'msg-text', text: message.body }),
-            el('time', { class: 'msg-time', text: fmtClock(date) })
+        const bubble = el('div', {
+            class: `bubble${message.attachment ? ' has-attachment' : ''}`
+        });
+
+        if (message.replyTo) bubble.append(renderQuote(message.replyTo));
+
+        if (message.attachment) {
+            bubble.append(renderAttachment(conv.id, message));
+        }
+
+        if (message.body) {
+            bubble.append(el('span', { class: 'msg-text', text: message.body }));
+        }
+
+        bubble.append(el('time', { class: 'msg-time', text: fmtClock(date) }));
+
+        const replyBtn = el('button', {
+            class: 'reply-btn',
+            type: 'button',
+            title: 'Reply',
+            'aria-label': 'Reply',
+            onclick: () => setReply(message)
+        }, svgIcon(ICON_REPLY));
+
+        row.append(el('div', { class: 'bubble-line' },
+            ...(mine ? [replyBtn, bubble] : [bubble, replyBtn])
         ));
 
         if (mine && message.id === lastMineId) {
@@ -1318,7 +1920,7 @@ async function loadOlder() {
 
 /* -------------------- Read receipts -------------------- */
 
-/* FIX: pendingReads prevents duplicate writes while earlier ones are in flight. */
+/* pendingReads prevents duplicate writes while earlier ones are in flight. */
 async function markMessagesRead(convId) {
     const bucket = state.msgs.get(convId);
 
@@ -1367,27 +1969,323 @@ async function markRead(convId) {
     }
 }
 
+/* -------------------- Reply, attachments, voice -------------------- */
+
+function setReply(message) {
+    if (!getConv(state.activeConvId)) return;
+
+    state.replyTo = {
+        id: message.id,
+        senderId: message.sender_id,
+        preview: previewOf(message)
+    };
+
+    const mine = message.sender_id === state.me.id;
+
+    $('#reply-bar-name').textContent =
+        `Replying to ${mine ? 'yourself' : usernameOf(message.sender_id)}`;
+    $('#reply-bar-preview').textContent = state.replyTo.preview;
+    $('#reply-bar').hidden = false;
+
+    $('#composer-input').focus();
+}
+
+function clearReply() {
+    state.replyTo = null;
+    $('#reply-bar').hidden = true;
+}
+
+function setPending(att) {
+    clearPending();
+
+    state.pending = att;
+
+    $('#attach-name').textContent = att.name;
+    $('#attach-size').textContent = fmtSize(att.size);
+
+    const thumb = $('#attach-thumb');
+
+    if (att.kind === 'image') {
+        attachThumbUrl = URL.createObjectURL(att.blob);
+        thumb.src = attachThumbUrl;
+        thumb.hidden = false;
+    } else {
+        thumb.hidden = true;
+    }
+
+    $('#attach-preview').hidden = false;
+}
+
+function clearPending() {
+    state.pending = null;
+
+    if (attachThumbUrl) {
+        URL.revokeObjectURL(attachThumbUrl);
+        attachThumbUrl = null;
+    }
+
+    $('#attach-thumb').removeAttribute('src');
+    $('#attach-preview').hidden = true;
+}
+
+async function onFilePicked(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+
+    if (!file || !getConv(state.activeConvId) || rec.recorder) return;
+
+    const fileName = cleanText(file.name || 'file', 100) || 'file';
+
+    try {
+        let att = null;
+
+        if (file.type.startsWith('image/')) {
+            try {
+                const blob = await compressImage(file);
+
+                const imgName = cleanText(
+                    `${fileName.replace(/\.[^.]+$/, '') || 'photo'}.jpg`,
+                    100
+                );
+
+                att = {
+                    kind: 'image',
+                    blob,
+                    name: imgName,
+                    mime: 'image/jpeg',
+                    size: blob.size,
+                    duration: 0
+                };
+
+            } catch (error) {
+                console.warn('Image compression failed:', error);
+
+                if (file.size > MAX_MEDIA_BYTES) throw new Error('TOO_BIG');
+            }
+        }
+
+        if (!att) {
+            if (file.size > MAX_MEDIA_BYTES) throw new Error('TOO_BIG');
+
+            att = {
+                kind: 'file',
+                blob: file,
+                name: fileName,
+                mime: cleanText(file.type || 'application/octet-stream', 100),
+                size: file.size,
+                duration: 0
+            };
+        }
+
+        setPending(att);
+
+    } catch (error) {
+        toast(
+            error.message === 'TOO_BIG'
+                ? `File is too large (max ${fmtSize(MAX_MEDIA_BYTES)}).`
+                : 'Could not read that file.',
+            'error'
+        );
+    }
+}
+
+/* ----- voice recording ----- */
+
+const rec = {
+    recorder: null,
+    stream: null,
+    chunks: [],
+    startedAt: 0,
+    timer: null,
+    action: 'send',
+    mime: '',
+    starting: false
+};
+
+function updateRecUI(active) {
+    $('#rec-bar').hidden = !active;
+    $('#composer-row').hidden = active;
+}
+
+function cleanupRecording() {
+    clearInterval(rec.timer);
+    rec.timer = null;
+
+    rec.stream?.getTracks().forEach(track => track.stop());
+
+    rec.recorder = null;
+    rec.stream = null;
+    rec.chunks = [];
+
+    updateRecUI(false);
+}
+
+function stopRecording(action) {
+    const recorder = rec.recorder;
+    if (!recorder) return;
+
+    rec.action = action;
+
+    clearInterval(rec.timer);
+    rec.timer = null;
+
+    if (recorder.state !== 'inactive') {
+        recorder.stop();
+    } else {
+        cleanupRecording();
+    }
+}
+
+async function startRecording() {
+    if (rec.recorder || rec.starting) return;
+
+    if (!getConv(state.activeConvId)) return;
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        toast('Voice recording is not supported in this browser.', 'error');
+        return;
+    }
+
+    if (state.pending) {
+        toast('Remove the attachment before recording.', 'error');
+        return;
+    }
+
+    rec.starting = true;
+
+    let stream;
+
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (error) {
+        console.error(error);
+        toast('Microphone access was denied.', 'error');
+        rec.starting = false;
+        return;
+    }
+
+    try {
+        const preferred = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/mp4',
+            'audio/ogg;codecs=opus'
+        ].find(type => MediaRecorder.isTypeSupported?.(type));
+
+        const options = { audioBitsPerSecond: 24000 };
+        if (preferred) options.mimeType = preferred;
+
+        const recorder = new MediaRecorder(stream, options);
+
+        rec.stream = stream;
+        rec.recorder = recorder;
+        rec.chunks = [];
+        rec.action = 'send';
+        rec.mime = (recorder.mimeType || preferred || 'audio/webm').split(';')[0];
+        rec.startedAt = Date.now();
+
+        recorder.ondataavailable = event => {
+            if (event.data && event.data.size) rec.chunks.push(event.data);
+        };
+
+        recorder.onerror = () => {
+            toast('Recording failed.', 'error');
+            cleanupRecording();
+        };
+
+        recorder.onstop = async () => {
+            const action = rec.action;
+            const chunks = rec.chunks;
+            const type = rec.mime;
+            const duration = Math.max(
+                1,
+                Math.round((Date.now() - rec.startedAt) / 1000)
+            );
+
+            cleanupRecording();
+
+            if (action !== 'send' || !chunks.length) return;
+
+            const blob = new Blob(chunks, { type });
+
+            if (blob.size > MAX_MEDIA_BYTES) {
+                toast('Voice message is too large. Try a shorter one.', 'error');
+                return;
+            }
+
+            await deliver('', {
+                kind: 'voice',
+                blob,
+                name: 'Voice message',
+                mime: type,
+                size: blob.size,
+                duration
+            });
+        };
+
+        $('#rec-time').textContent = '0:00';
+        updateRecUI(true);
+
+        recorder.start();
+
+        rec.timer = setInterval(() => {
+            const seconds = (Date.now() - rec.startedAt) / 1000;
+
+            $('#rec-time').textContent = fmtDuration(seconds);
+
+            if (seconds >= MAX_VOICE_SECONDS) {
+                toast('Reached the 1 minute limit. Sending…');
+                stopRecording('send');
+            }
+        }, 250);
+
+    } catch (error) {
+        console.error(error);
+        stream.getTracks().forEach(track => track.stop());
+        rec.recorder = null;
+        rec.stream = null;
+        updateRecUI(false);
+        toast('Could not start recording.', 'error');
+
+    } finally {
+        rec.starting = false;
+    }
+}
+
+function resetComposerState() {
+    stopRecording('cancel');
+    clearPending();
+    clearReply();
+}
+
 /* -------------------- Send messages -------------------- */
 
-async function sendMessage(event) {
-    event.preventDefault();
-
+async function deliver(body, att) {
     const conv = getConv(state.activeConvId);
-    const input = $('#composer-input');
 
-    if (!conv || state.sending) return;
-
-    const body = cleanText(input.value, MAX_MESSAGE_LEN);
-    if (!body) return;
+    if (!conv || state.sending) return false;
 
     if (conv.type === 'dm' && state.blocked.has(conv.other_user_id)) {
-        return toast('You cannot message this user.', 'error');
+        toast('You cannot message this user.', 'error');
+        return false;
     }
 
     state.sending = true;
     $('#btn-send').disabled = true;
 
+    const reply = state.replyTo;
+
     try {
+        let mediaData = null;
+
+        if (att) {
+            mediaData = await blobToBase64(att.blob);
+
+            if (mediaData.length > MAX_MEDIA_CHARS) {
+                throw new Error('TOO_BIG');
+            }
+        }
+
         const convRef = doc(db, 'conversations', conv.id);
 
         const messageRef = doc(collection(
@@ -1396,6 +2294,12 @@ async function sendMessage(event) {
             conv.id,
             'messages'
         ));
+
+        const mediaRef = att
+            ? doc(db, 'conversations', conv.id, 'media', messageRef.id)
+            : null;
+
+        const lastMessage = body || (att ? attachmentLabel(att) : '');
 
         await runTransaction(db, async transaction => {
             const snap = await transaction.get(convRef);
@@ -1420,35 +2324,91 @@ async function sendMessage(event) {
 
             unreadCounts[state.me.id] = 0;
 
-            transaction.set(messageRef, {
+            const payload = {
                 senderId: state.me.id,
                 body,
                 createdAt: serverTimestamp(),
                 readBy: [state.me.id]
-            });
+            };
+
+            if (reply) {
+                payload.replyTo = {
+                    id: reply.id,
+                    senderId: reply.senderId,
+                    preview: reply.preview
+                };
+            }
+
+            if (att) {
+                payload.attachment = {
+                    kind: att.kind,
+                    name: att.name,
+                    mime: att.mime,
+                    size: att.size,
+                    duration: att.duration || 0
+                };
+
+                transaction.set(mediaRef, {
+                    senderId: state.me.id,
+                    data: mediaData,
+                    createdAt: serverTimestamp()
+                });
+            }
+
+            transaction.set(messageRef, payload);
 
             transaction.update(convRef, {
-                lastMessage: body,
+                lastMessage,
                 lastMessageAt: serverTimestamp(),
                 lastSenderId: state.me.id,
                 unreadCounts
             });
         });
 
-        input.value = '';
-        autosize(input);
+        if (att) primeMedia(`${conv.id}/${messageRef.id}`, att.blob);
 
-        await setTypingStatus(false);
+        clearReply();
+
+        return true;
 
     } catch (error) {
         console.error(error);
-        toast('Message could not be sent.', 'error');
+
+        toast(
+            error.message === 'TOO_BIG'
+                ? 'That file is too large to send.'
+                : 'Message could not be sent.',
+            'error'
+        );
+
+        return false;
 
     } finally {
         state.sending = false;
         $('#btn-send').disabled = false;
         updateComposer();
     }
+}
+
+async function sendMessage(event) {
+    event.preventDefault();
+
+    if (rec.recorder) return;
+
+    const input = $('#composer-input');
+    const body = cleanText(input.value, MAX_MESSAGE_LEN);
+    const att = state.pending;
+
+    if (!body && !att) return;
+
+    const ok = await deliver(body, att);
+    if (!ok) return;
+
+    input.value = '';
+    autosize(input);
+    clearPending();
+
+    await setTypingStatus(false);
 }
 
 function autosize(textarea) {
@@ -1483,7 +2443,7 @@ function subscribeRealtime() {
 
             if (state.me?.id !== me) return;
 
-            /* FIX: keep the open chat's unread counter at zero while it is visible. */
+            /* Keep the open chat's unread counter at zero while it is visible. */
             const open = getConv(state.activeConvId);
 
             if (open && open.unread > 0 && document.visibilityState === 'visible') {
@@ -1552,16 +2512,9 @@ function subscribeMessages(convId) {
         snapshot => {
             if (state.activeConvId !== convId) return;
 
-            const rows = snapshot.docs.map(d => ({
-                id: d.id,
-                conversation_id: convId,
-                sender_id: d.data().senderId,
-                body: d.data().body,
-                created_at: d.data().createdAt,
-                readBy: Array.isArray(d.data().readBy)
-                    ? d.data().readBy
-                    : []
-            })).reverse();
+            const rows = snapshot.docs
+                .map(d => mapMessage(d.id, d.data(), convId))
+                .reverse();
 
             const bucket = state.msgs.get(convId);
 
@@ -1941,6 +2894,7 @@ async function respondRequest(requestId, accept) {
 
 async function openProfile(userId) {
     stopMessageListener();
+    resetComposerState();
 
     state.activeConvId = null;
     state.activeProfileId = userId;
@@ -1992,7 +2946,11 @@ function renderProfile(profile) {
     const online = isMe || state.online.has(profile.id);
 
     body.append(
-        avatar(profile.username, { size: 'lg', online }),
+        avatar(profile.username, {
+            size: 'lg',
+            online,
+            photo: isMe ? state.me.photo : profile.photo
+        }),
 
         el('h2', { class: 'profile-name', text: profile.username }),
 
@@ -2181,6 +3139,70 @@ async function saveBio() {
     }
 }
 
+/* ----- profile photo ----- */
+
+function refreshAvatars() {
+    renderMe();
+    renderConversations();
+    renderOnlineList();
+
+    if (state.activeConvId) updateChatHeader();
+
+    refreshProfileView();
+}
+
+async function onPhotoPicked(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+
+    if (!file || !state.me) return;
+
+    if (!file.type.startsWith('image/')) {
+        toast('Choose an image file.', 'error');
+        return;
+    }
+
+    const button = $('#btn-change-photo');
+    button.disabled = true;
+
+    try {
+        const photo = await makeAvatarData(file);
+
+        await updateDoc(doc(db, 'users', state.me.id), { photo });
+
+        state.me.photo = photo;
+        cacheProfile(state.me);
+
+        refreshAvatars();
+        toast('Profile photo updated');
+
+    } catch (error) {
+        console.error(error);
+        toast('Could not update your photo.', 'error');
+
+    } finally {
+        button.disabled = false;
+    }
+}
+
+async function removePhoto() {
+    if (!state.me?.photo) return;
+
+    try {
+        await updateDoc(doc(db, 'users', state.me.id), { photo: '' });
+
+        state.me.photo = '';
+        cacheProfile(state.me);
+
+        refreshAvatars();
+        toast('Profile photo removed');
+
+    } catch (error) {
+        console.error(error);
+        toast('Could not remove your photo.', 'error');
+    }
+}
+
 /* -------------------- Groups -------------------- */
 
 function getContacts() {
@@ -2323,6 +3345,7 @@ function renderGroupInfo() {
 
         ul.append(el('li', { class: 'row' },
             avatar(name, {
+                uid: member.user_id,
                 online: isMe ? true : state.online.has(member.user_id)
             }),
 
@@ -2446,12 +3469,32 @@ function bindUI() {
     $('#btn-save-bio').addEventListener('click', saveBio);
     $('#btn-logout').addEventListener('click', logout);
 
+    $('#btn-change-photo').addEventListener('click', () => $('#pfp-input').click());
+    $('#pfp-input').addEventListener('change', onPhotoPicked);
+    $('#btn-remove-photo').addEventListener('click', removePhoto);
+
     $('#btn-back-chat').addEventListener('click', showEmpty);
     $('#btn-back-profile').addEventListener('click', showEmpty);
 
     $('#btn-chat-info').addEventListener('click', openGroupInfo);
+    $('#btn-chat-style').addEventListener('click', openStyleDialog);
+    $('#btn-style-reset').addEventListener('click', resetChatSettings);
 
     $('#composer-form').addEventListener('submit', sendMessage);
+
+    /* attachments, replies, voice */
+    $('#btn-attach').addEventListener('click', () => $('#file-input').click());
+    $('#file-input').addEventListener('change', onFilePicked);
+    $('#btn-attach-remove').addEventListener('click', clearPending);
+    $('#btn-reply-cancel').addEventListener('click', clearReply);
+
+    $('#btn-mic').addEventListener('click', startRecording);
+    $('#btn-rec-cancel').addEventListener('click', () => stopRecording('cancel'));
+    $('#btn-rec-send').addEventListener('click', () => stopRecording('send'));
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        $('#btn-mic').hidden = true;
+    }
 
     const input = $('#composer-input');
 
@@ -2461,6 +3504,11 @@ function bindUI() {
     });
 
     input.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && state.replyTo) {
+            clearReply();
+            return;
+        }
+
         if (
             event.key === 'Enter' &&
             !event.shiftKey &&
