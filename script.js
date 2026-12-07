@@ -36,6 +36,9 @@ const firebaseConfig = {
     apiKey: "AIzaSyA4vCDJDZxHzadF35Qid4vTtW_8DOdbaMA",
     authDomain: "murmur-chat-d5b28.firebaseapp.com",
     projectId: "murmur-chat-d5b28",
+    /* Realtime Database URL. If your database was created outside the US,
+       replace this with the exact URL shown in Firebase Console > Realtime Database. */
+    databaseURL: "https://murmur-chat-d5b28-default-rtdb.firebaseio.com",
     storageBucket: "murmur-chat-d5b28.firebasestorage.app",
     messagingSenderId: "372332234739",
     appId: "1:372332234739:web:6043e008a638755860b486",
@@ -130,6 +133,9 @@ const mediaPromises = new Map();
 const mediaUrls = new Map();
 const audioEls = new Map();
 let attachThumbUrl = null;
+
+/* Error to show on the login screen after a failed startup (teardown clears the form). */
+let startupError = '';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -506,6 +512,9 @@ function attachMedia(convId, msgId, mime) {
 }
 
 function primeMedia(key, blob) {
+    /* Already cached (or being fetched) by the live listener: keep that one. */
+    if (mediaPromises.has(key) || mediaUrls.has(key)) return;
+
     const url = URL.createObjectURL(blob);
     mediaUrls.set(key, url);
     mediaPromises.set(key, Promise.resolve(url));
@@ -768,7 +777,12 @@ async function logout() {
     const uid = state.me?.id;
 
     try {
-        clearTypingStatus();
+        if (state.activeConvId && uid) {
+            await set(ref(rtdb, `typing/${state.activeConvId}/${uid}`), {
+                isTyping: false,
+                lastChanged: Date.now()
+            });
+        }
 
         if (uid) {
             await set(ref(rtdb, `status/${uid}`), {
@@ -823,13 +837,16 @@ async function startApp(user) {
     } catch (error) {
         console.error('App startup:', error);
 
-        state.me = null;
+        /* teardown() resets the login form, so remember the message for it. */
+        startupError =
+            'Could not load your account. Check your database rules.';
 
-        setAuthError(
-            'Could not load your account. Check your database rules.'
-        );
+        await signOut(auth).catch(console.error);
 
-        await signOut(auth);
+        /* If sign-out did not trigger teardown (already signed out), show it now. */
+        if (startupError) {
+            teardown();
+        }
 
     } finally {
         state.starting = false;
@@ -856,6 +873,9 @@ function clearListeners() {
 }
 
 function teardown() {
+    /* Clear the user first so no typing/presence writes are attempted while signed out. */
+    state.me = null;
+
     clearListeners();
     resetComposerState();
     clearMediaCaches();
@@ -899,6 +919,11 @@ function teardown() {
 
     setAuthMode('login');
     showAuth();
+
+    if (startupError) {
+        setAuthError(startupError);
+        startupError = '';
+    }
 }
 
 /* -------------------- Blocks, settings and requests -------------------- */
@@ -1762,6 +1787,10 @@ function renderMessages() {
     const conv = getConv(state.activeConvId);
     const bucket = state.msgs.get(state.activeConvId);
 
+    /* Rebuilding the list resets scroll and pauses audio, so remember both. */
+    const prevTop = box.scrollTop;
+    const playing = [...audioEls.values()].filter(a => !a.paused && !a.ended);
+
     box.replaceChildren();
 
     if (!conv || !bucket) return;
@@ -1876,6 +1905,13 @@ function renderMessages() {
         lastSender = message.sender_id;
         lastTime = date.getTime();
     }
+
+    /* Callers that need a different position (bottom, load-older) set it afterwards. */
+    box.scrollTop = prevTop;
+
+    playing.forEach(audio => {
+        if (audio.paused) audio.play().catch(() => { /* ignore */ });
+    });
 }
 
 function scrollToBottom() {
@@ -2611,6 +2647,9 @@ async function setTypingStatus(isTyping) {
     const typingRef = ref(rtdb, `typing/${convId}/${uid}`);
 
     if (!isTyping) {
+        /* Nothing to clear: avoids a database write on every empty keystroke. */
+        if (!state.typingActive && !state.typingTimer) return;
+
         if (state.typingTimer) {
             clearTimeout(state.typingTimer);
             state.typingTimer = null;
@@ -2778,14 +2817,30 @@ async function sendRequest(userId) {
                 transaction.get(reverseRef)
             ]);
 
-            if (existing.exists() && existing.data().status === 'pending') {
-                throw new Error('You already sent a request.');
-            }
-
             if (reverse.exists() && reverse.data().status === 'pending') {
                 throw new Error(
                     'This person has already requested to message you.'
                 );
+            }
+
+            if (existing.exists()) {
+                const status = existing.data().status;
+
+                if (status === 'pending') {
+                    throw new Error('You already sent a request.');
+                }
+
+                if (status === 'accepted') {
+                    throw new Error('You are already connected.');
+                }
+
+                /* A declined request can be re-sent: it is an update, not a create. */
+                transaction.update(requestRef, {
+                    status: 'pending',
+                    updatedAt: serverTimestamp()
+                });
+
+                return;
             }
 
             transaction.set(requestRef, {
