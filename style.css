@@ -439,6 +439,8 @@ textarea { resize: none; }
 
 .empty-note { padding: 10px 8px; color: var(--muted); font-size: 13.5px; font-weight: 600; }
 
+.empty-note.flush-note { padding-left: 0; }
+
 .search { padding: 4px 4px 0; }
 
 /* ---------- Rows ---------- */
@@ -667,6 +669,7 @@ li.row { cursor: default; }
     border: 2px solid var(--lav-soft);
     box-shadow: 0 3px 10px rgba(164, 139, 255, .12);
     overflow-wrap: anywhere;
+    touch-action: manipulation;
     transition: transform .25s var(--bounce);
 }
 
@@ -720,6 +723,37 @@ li.row { cursor: default; }
     text-align: right;
     margin: 3px 8px 0;
 }
+
+.msg-receipt.clickable {
+    padding: 0;
+    border: 0;
+    background: none;
+    cursor: pointer;
+    align-self: flex-end;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
+    font-family: inherit;
+}
+
+/* likes */
+.like-chip {
+    position: relative;
+    z-index: 1;
+    margin: -6px 10px 0;
+    padding: 1px 9px;
+    border: 2px solid #fff;
+    border-radius: 999px;
+    background: var(--pink-soft);
+    color: #e8478f;
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+    box-shadow: 0 2px 6px rgba(232, 71, 143, .2);
+    transition: transform .25s var(--bounce);
+}
+
+.like-chip:hover { transform: scale(1.1); }
+.like-chip.mine { background: var(--pink); color: #fff; }
 
 .reply-btn {
     flex: none;
@@ -977,9 +1011,12 @@ li.row { cursor: default; }
 
 .profile-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 28px; }
 
+.request-note { max-width: 420px; margin-top: 18px; }
+
 /* ---------- Dialogs ---------- */
 dialog {
     width: min(440px, calc(100% - 32px));
+    max-height: calc(100dvh - 32px);
     padding: 0;
     border: 3px solid #fff;
     border-radius: 28px;
@@ -1011,6 +1048,9 @@ dialog::backdrop { background: rgba(120, 90, 170, .3); backdrop-filter: blur(3px
 
 .dlg-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
 .dlg-actions.spread { justify-content: space-between; }
+
+.info-edit-row { align-items: center; }
+.info-edit-row input { flex: 1; min-width: 0; }
 
 .checklist { max-height: 200px; overflow-y: auto; border: 2px solid var(--border); border-radius: 18px; padding: 6px; }
 
@@ -1088,6 +1128,7 @@ dialog::backdrop { background: rgba(120, 90, 170, .3); backdrop-filter: blur(3px
 .messages[data-wallpaper="night"] .day-sep span { background: #3a3158; border-color: #4a3f73; }
 .messages[data-wallpaper="night"] .msg.theirs .bubble { background: #3d3360; border-color: #4a3f73; color: #f3ecff; }
 .messages[data-wallpaper="night"] .msg.theirs .quote { background: rgba(255, 255, 255, .1); color: #f3ecff; }
+.messages[data-wallpaper="night"] .like-chip { border-color: #2a2340; }
 
 /* image viewer */
 #dlg-image { width: min(900px, calc(100% - 24px)); }
@@ -1176,6 +1217,7 @@ dialog::backdrop { background: rgba(120, 90, 170, .3); backdrop-filter: blur(3px
     .att-image:hover,
     .att-voice-btn:hover,
     .att-file:hover,
+    .like-chip:hover,
     .swatch:hover,
     .wp:hover {
         transform: none;
@@ -1220,6 +1262,8 @@ dialog::backdrop { background: rgba(120, 90, 170, .3); backdrop-filter: blur(3px
     select { font-size: 16px; }
 
     .auth-box { padding: 28px 22px; }
+
+    .dlg-body { padding: 22px; }
 }
 
 @media (max-width: 380px) {
