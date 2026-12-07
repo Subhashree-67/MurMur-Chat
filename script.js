@@ -4,9 +4,10 @@
    MURMUR — Firebase client
    Firestore: profiles, requests, conversations, messages, media
    Realtime Database: online presence, typing indicators
-   Features: read receipts, groups, blocking, reporting,
-             replies, voice messages, images/files,
-             profile photos, per-chat customization
+   Features: read receipts (and "seen by" in groups), groups with
+             editable name/image, blocking, reporting, replies,
+             double-tap likes, request notes, voice messages,
+             images/files, profile photos, per-chat customization
    ============================================================ */
 
 import { initializeApp } from
@@ -53,6 +54,7 @@ const rtdb = getDatabase(app);
 const PAGE_SIZE = 50;
 const MAX_MESSAGE_LEN = 2000;
 const MAX_BIO_LEN = 160;
+const MAX_NOTE_LEN = 500;
 const USERNAME_RE = /^[A-Za-z0-9_]{3,20}$/;
 const TYPING_TIMEOUT = 1800;
 
@@ -125,6 +127,10 @@ const state = {
 };
 
 const pendingReads = new Set();
+const likeBusy = new Set();
+const requestNotes = new Map();   /* requestId -> [note, ...] (notes I received) */
+const noteDrafts = new Map();     /* userId -> unsent request note */
+let requestBusy = false;
 let searchTimer = null;
 let reqTimer = null;
 
@@ -308,6 +314,7 @@ function toast(message, type = 'info') {
     setTimeout(() => item.remove(), 3800);
 }
 
+/* Only inline data: images are ever rendered as photos (blocks remote URLs). */
 function avatar(name, opts = {}) {
     const photo = opts.photo ??
         (opts.uid ? state.profiles.get(opts.uid)?.photo : '');
@@ -317,11 +324,7 @@ function avatar(name, opts = {}) {
         'aria-hidden': 'true'
     });
 
-    if (
-        !opts.group &&
-        typeof photo === 'string' &&
-        photo.startsWith('data:image/')
-    ) {
+    if (typeof photo === 'string' && photo.startsWith('data:image/')) {
         node.append(el('img', { src: photo, alt: '' }));
     } else {
         node.append(opts.group ? '#' : (name || '?').charAt(0).toUpperCase());
@@ -883,6 +886,10 @@ function teardown() {
     clearTimeout(searchTimer);
     clearTimeout(reqTimer);
     pendingReads.clear();
+    likeBusy.clear();
+    requestNotes.clear();
+    noteDrafts.clear();
+    requestBusy = false;
 
     Object.assign(state, {
         me: null,
@@ -912,6 +919,8 @@ function teardown() {
 
     $$('#chat-list, #search-results, #online-list, #incoming-list, #outgoing-list, #message-list')
         .forEach(node => node.replaceChildren());
+
+    $$('dialog[open]').forEach(dialog => dialog.close());
 
     $('#search-input').value = '';
     $('#search-results-wrap').hidden = true;
@@ -986,6 +995,28 @@ async function loadRequests() {
 
     if (state.me?.id !== me) return;
 
+    /* Notes the sender attached to a request. Non-fatal if they cannot be read. */
+    const notes = new Map();
+
+    await Promise.all(state.incoming.map(async r => {
+        try {
+            const s = await getDocs(query(
+                collection(db, 'dmRequests', r.id, 'messages'),
+                orderBy('createdAt'),
+                limit(3)
+            ));
+
+            notes.set(r.id, s.docs.map(d => String(d.data().body || '')));
+        } catch (error) {
+            console.error('Request notes:', error);
+        }
+    }));
+
+    if (state.me?.id !== me) return;
+
+    requestNotes.clear();
+    notes.forEach((value, key) => requestNotes.set(key, value));
+
     renderRequests();
     updateBadges();
     refreshProfileView();
@@ -1057,6 +1088,9 @@ function mapMessage(id, data, convId) {
         body: data.body || '',
         created_at: data.createdAt,
         readBy: Array.isArray(data.readBy) ? data.readBy : [],
+        likes: Array.isArray(data.likes)
+            ? data.likes.filter(x => typeof x === 'string')
+            : [],
         replyTo: data.replyTo && typeof data.replyTo === 'object'
             ? data.replyTo
             : null,
@@ -1167,6 +1201,7 @@ function renderConversations() {
                 avatar(title, {
                     group: !isDM,
                     uid: isDM ? conv.other_user_id : null,
+                    photo: isDM ? undefined : (conv.photo || ''),
                     online: isDM
                         ? state.online.has(conv.other_user_id)
                         : null
@@ -1238,6 +1273,7 @@ function renderRequests() {
 
     for (const request of state.incoming) {
         const name = usernameOf(request.fromUid);
+        const notes = requestNotes.get(request.id) || [];
 
         incoming.append(el('li', { class: 'row' },
             avatar(name, { uid: request.fromUid }),
@@ -1248,7 +1284,13 @@ function renderRequests() {
                     text: name,
                     onclick: () => openProfile(request.fromUid)
                 }),
-                el('span', { class: 'row-sub', text: 'wants to message you' })
+                el('span', {
+                    class: 'row-sub',
+                    title: notes.join('\n'),
+                    text: notes.length
+                        ? notes.join(' · ')
+                        : 'wants to message you'
+                })
             ),
             el('span', { class: 'row-actions' },
                 btn('Accept', 'small primary',
@@ -1548,6 +1590,7 @@ function updateChatHeader() {
         avatar(title, {
             group: !isDM,
             uid: isDM ? conv.other_user_id : null,
+            photo: isDM ? undefined : (conv.photo || ''),
             online: isDM
                 ? state.online.has(conv.other_user_id)
                 : null
@@ -1782,6 +1825,65 @@ function renderAttachment(convId, message) {
     return fileBtn;
 }
 
+/* ----- likes ----- */
+
+async function toggleLike(message) {
+    const convId = state.activeConvId;
+    if (!convId || !state.me || likeBusy.has(message.id)) return;
+
+    const conv = getConv(convId);
+    if (conv?.type === 'dm' && state.blocked.has(conv.other_user_id)) return;
+
+    /* A double click selects a word; clear that so the bubble doesn't flash blue. */
+    window.getSelection()?.removeAllRanges();
+
+    const liked = message.likes.includes(state.me.id);
+    likeBusy.add(message.id);
+
+    try {
+        await updateDoc(
+            doc(db, 'conversations', convId, 'messages', message.id),
+            { likes: liked ? arrayRemove(state.me.id) : arrayUnion(state.me.id) }
+        );
+    } catch (error) {
+        console.error(error);
+        toast('Could not update like.', 'error');
+    } finally {
+        likeBusy.delete(message.id);
+    }
+}
+
+/* ----- seen by (groups) ----- */
+
+function openSeenDialog(message) {
+    const conv = getConv(state.activeConvId);
+    if (!conv || conv.type !== 'group') return;
+
+    const readers = new Set(
+        (message.readBy || []).filter(u => u !== message.sender_id)
+    );
+
+    const members = (conv.memberIds || []).filter(u => u !== message.sender_id);
+
+    const row = uid => el('li', { class: 'row' },
+        avatar(usernameOf(uid), { uid }),
+        el('span', { class: 'row-main' },
+            el('span', { class: 'row-title', text: usernameOf(uid) })
+        )
+    );
+
+    const seen = members.filter(u => readers.has(u));
+    const unseen = members.filter(u => !readers.has(u));
+
+    $('#seen-list').replaceChildren(...seen.map(row));
+    $('#unseen-list').replaceChildren(...unseen.map(row));
+
+    $('#seen-empty').hidden = seen.length > 0;
+    $('#unseen-empty').hidden = unseen.length > 0;
+
+    $('#dlg-seen').showModal();
+}
+
 function renderMessages() {
     const box = $('#message-list');
     const conv = getConv(state.activeConvId);
@@ -1852,7 +1954,8 @@ function renderMessages() {
         }
 
         const bubble = el('div', {
-            class: `bubble${message.attachment ? ' has-attachment' : ''}`
+            class: `bubble${message.attachment ? ' has-attachment' : ''}`,
+            ondblclick: () => toggleLike(message)
         });
 
         if (message.replyTo) bubble.append(renderQuote(message.replyTo));
@@ -1879,6 +1982,19 @@ function renderMessages() {
             ...(mine ? [replyBtn, bubble] : [bubble, replyBtn])
         ));
 
+        if (message.likes.length) {
+            const likedByMe = message.likes.includes(state.me.id);
+
+            row.append(el('button', {
+                class: `like-chip${likedByMe ? ' mine' : ''}`,
+                type: 'button',
+                title: message.likes.map(usernameOf).join(', '),
+                'aria-label': `${message.likes.length} likes`,
+                onclick: () => toggleLike(message),
+                text: `❤ ${message.likes.length}`
+            }));
+        }
+
         if (mine && message.id === lastMineId) {
             let receipt = 'Sent';
 
@@ -1897,7 +2013,15 @@ function renderMessages() {
                 }
             }
 
-            row.append(el('span', { class: 'msg-receipt', text: receipt }));
+            const canList = conv.type === 'group';
+
+            row.append(el(canList ? 'button' : 'span', {
+                class: `msg-receipt${canList ? ' clickable' : ''}`,
+                type: canList ? 'button' : null,
+                title: canList ? 'See who has read this' : null,
+                text: receipt,
+                onclick: canList ? () => openSeenDialog(message) : null
+            }));
         }
 
         box.append(row);
@@ -2494,6 +2618,7 @@ function subscribeRealtime() {
             updateBadges();
 
             if (activeId && !getConv(activeId)) {
+                $('#dlg-group-info').close();
                 showEmpty();
                 return;
             }
@@ -2501,6 +2626,16 @@ function subscribeRealtime() {
             if (state.activeConvId) {
                 updateChatHeader();
                 updateComposer();
+
+                const current = getConv(state.activeConvId);
+
+                if (current?.type === 'group') {
+                    await loadGroupMembers(current.id);
+
+                    if (state.me?.id !== me) return;
+
+                    if ($('#dlg-group-info').open) renderGroupInfo();
+                }
             }
         },
 
@@ -2798,23 +2933,34 @@ function startPresence() {
 
 /* -------------------- DM requests -------------------- */
 
-async function sendRequest(userId) {
-    if (!userId || userId === state.me.id) return;
+/* The optional note is stored in up to 3 fixed slots (m1-m3) under the request.
+   The recipient can read it before accepting; nothing records whether they did,
+   so the sender never learns if it was viewed. */
+async function sendRequest(userId, text = '') {
+    if (!userId || userId === state.me.id || requestBusy) return;
 
     if (state.blocked.has(userId)) {
         return toast('Unblock this user before sending a request.', 'error');
     }
 
+    const note = cleanText(text, MAX_NOTE_LEN);
     const id = `${state.me.id}_${userId}`;
+
+    requestBusy = true;
 
     try {
         const requestRef = doc(db, 'dmRequests', id);
         const reverseRef = doc(db, 'dmRequests', `${userId}_${state.me.id}`);
 
+        const slots = ['m1', 'm2', 'm3'].map(slot =>
+            doc(db, 'dmRequests', id, 'messages', slot)
+        );
+
         await runTransaction(db, async transaction => {
-            const [existing, reverse] = await Promise.all([
+            const [existing, reverse, ...slotSnaps] = await Promise.all([
                 transaction.get(requestRef),
-                transaction.get(reverseRef)
+                transaction.get(reverseRef),
+                ...slots.map(slotRef => transaction.get(slotRef))
             ]);
 
             if (reverse.exists() && reverse.data().status === 'pending') {
@@ -2839,18 +2985,28 @@ async function sendRequest(userId) {
                     status: 'pending',
                     updatedAt: serverTimestamp()
                 });
-
-                return;
+            } else {
+                transaction.set(requestRef, {
+                    fromUid: state.me.id,
+                    toUid: userId,
+                    status: 'pending',
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp()
+                });
             }
 
-            transaction.set(requestRef, {
-                fromUid: state.me.id,
-                toUid: userId,
-                status: 'pending',
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp()
-            });
+            const free = slotSnaps.findIndex(snap => !snap.exists());
+
+            if (note && free !== -1) {
+                transaction.set(slots[free], {
+                    senderId: state.me.id,
+                    body: note,
+                    createdAt: serverTimestamp()
+                });
+            }
         });
+
+        noteDrafts.delete(userId);
 
         toast('Request sent');
 
@@ -2859,6 +3015,9 @@ async function sendRequest(userId) {
     } catch (error) {
         console.error(error);
         toast(error.message || 'Could not send request.', 'error');
+
+    } finally {
+        requestBusy = false;
     }
 }
 
@@ -3057,8 +3216,26 @@ function renderProfile(profile) {
             actions.append(btn('Request sent', '', null, true));
 
         } else if (!blocked) {
+            /* The draft survives re-renders (presence updates redraw this view). */
+            const note = el('textarea', {
+                class: 'request-note',
+                rows: '3',
+                maxlength: String(MAX_NOTE_LEN),
+                placeholder:
+                    "Add a message (optional). They can read it now, but you won't see if they did until they accept.",
+                'aria-label': 'Message request note'
+            });
+
+            note.value = noteDrafts.get(profile.id) || '';
+
+            note.addEventListener('input', () => {
+                noteDrafts.set(profile.id, note.value);
+            });
+
+            body.append(note);
+
             actions.append(btn('Send message request', 'primary',
-                () => sendRequest(profile.id)));
+                () => sendRequest(profile.id, note.value)));
         }
 
         actions.append(
@@ -3394,6 +3571,21 @@ function renderGroupInfo() {
 
     const isAdmin = conv.adminUid === state.me.id;
 
+    /* Name and image editor: admin only (enforced by the Firestore rules as well). */
+    $('#info-edit-wrap').hidden = !isAdmin;
+
+    if (isAdmin) {
+        $('#info-avatar').replaceChildren(
+            avatar(conv.name, { group: true, photo: conv.photo || '' })
+        );
+
+        if (document.activeElement !== $('#info-name')) {
+            $('#info-name').value = conv.name || '';
+        }
+
+        $('#btn-info-photo-remove').hidden = !conv.photo;
+    }
+
     for (const member of state.groupMembers) {
         const name = usernameOf(member.user_id);
         const isMe = member.user_id === state.me.id;
@@ -3430,6 +3622,72 @@ function renderGroupInfo() {
             el('option', { value: c.id, text: c.username })
         )
     );
+}
+
+async function saveGroupName() {
+    const conv = getConv(state.activeConvId);
+    if (!conv || conv.type !== 'group' || conv.adminUid !== state.me.id) return;
+
+    const name = cleanText($('#info-name').value, 50).replace(/\s+/g, ' ');
+
+    if (!name) {
+        $('#info-error').textContent = 'Group name cannot be empty.';
+        return;
+    }
+
+    if (name === conv.name) return;
+
+    const button = $('#btn-info-rename');
+    button.disabled = true;
+
+    try {
+        await updateDoc(doc(db, 'conversations', conv.id), { name });
+
+        $('#info-error').textContent = '';
+        toast('Group name updated');
+
+    } catch (error) {
+        console.error(error);
+        $('#info-error').textContent = 'Could not rename the group.';
+
+    } finally {
+        button.disabled = false;
+    }
+}
+
+async function setGroupPhoto(photo) {
+    const conv = getConv(state.activeConvId);
+    if (!conv || conv.type !== 'group' || conv.adminUid !== state.me.id) return;
+
+    try {
+        await updateDoc(doc(db, 'conversations', conv.id), { photo });
+
+        $('#info-error').textContent = '';
+        toast(photo ? 'Group image updated' : 'Group image removed');
+
+    } catch (error) {
+        console.error(error);
+        $('#info-error').textContent = 'Could not update the group image.';
+    }
+}
+
+async function onGroupPhotoPicked(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+
+    if (!file) return;
+
+    if (!file.type.startsWith('image/')) {
+        $('#info-error').textContent = 'Choose an image file.';
+        return;
+    }
+
+    try {
+        await setGroupPhoto(await makeAvatarData(file));
+    } catch (error) {
+        console.error(error);
+        $('#info-error').textContent = 'That image is too large or unreadable.';
+    }
 }
 
 async function addGroupMember() {
@@ -3579,6 +3837,18 @@ function bindUI() {
     $('#btn-info-add').addEventListener('click', addGroupMember);
     $('#btn-leave-group').addEventListener('click', leaveGroup);
     $('#report-form').addEventListener('submit', submitReport);
+
+    /* group name + image (admin) */
+    $('#btn-info-rename').addEventListener('click', saveGroupName);
+    $('#info-name').addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            saveGroupName();
+        }
+    });
+    $('#btn-info-photo').addEventListener('click', () => $('#info-photo-input').click());
+    $('#btn-info-photo-remove').addEventListener('click', () => setGroupPhoto(''));
+    $('#info-photo-input').addEventListener('change', onGroupPhotoPicked);
 
     $$('dialog').forEach(dialog => {
         dialog.addEventListener('click', event => {
