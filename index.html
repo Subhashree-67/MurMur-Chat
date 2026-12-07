@@ -327,6 +327,21 @@
     <dialog id="dlg-group-info">
         <div class="dlg-body">
             <h3 id="info-title">Group</h3>
+
+            <div id="info-edit-wrap" class="field" hidden>
+                <span>Group name and image (admin)</span>
+                <div class="inline info-edit-row">
+                    <span id="info-avatar"></span>
+                    <input id="info-name" type="text" maxlength="50" autocomplete="off" aria-label="Group name">
+                    <button id="btn-info-rename" class="btn small primary" type="button">Save</button>
+                </div>
+                <div class="photo-actions">
+                    <button id="btn-info-photo" class="btn small" type="button">Change image</button>
+                    <button id="btn-info-photo-remove" class="btn small ghost" type="button">Remove</button>
+                </div>
+                <input id="info-photo-input" type="file" accept="image/*" hidden>
+            </div>
+
             <h4 class="section-label flush">Members</h4>
             <ul id="info-members" class="list plain"></ul>
 
@@ -343,6 +358,21 @@
             <div class="dlg-actions spread">
                 <button id="btn-leave-group" class="btn danger-text" type="button">Leave group</button>
                 <button class="btn" type="button" data-close>Close</button>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog id="dlg-seen">
+        <div class="dlg-body">
+            <h3>Message info</h3>
+            <h4 class="section-label flush">Seen by</h4>
+            <ul id="seen-list" class="list plain"></ul>
+            <p id="seen-empty" class="empty-note flush-note" hidden>Nobody yet.</p>
+            <h4 class="section-label flush">Not seen yet</h4>
+            <ul id="unseen-list" class="list plain"></ul>
+            <p id="unseen-empty" class="empty-note flush-note" hidden>Everyone has seen it.</p>
+            <div class="dlg-actions">
+                <button class="btn primary" type="button" data-close>Close</button>
             </div>
         </div>
     </dialog>
