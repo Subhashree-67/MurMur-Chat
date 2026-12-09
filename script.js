@@ -1,13 +1,21 @@
 'use strict';
 
 /* ============================================================
-   MURMUR — Firebase client
+   MURMUR — Firebase client (Spark-plan optimised)
    Firestore: profiles, requests, conversations, messages, media
    Realtime Database: online presence, typing indicators
    Features: read receipts (and "seen by" in groups), groups with
              editable name/image, blocking, reporting, replies,
              double-tap likes, request notes, voice messages,
              images/files, profile photos, per-chat customization
+
+   Usage optimisations in this version:
+   - messages are sent with one writeBatch (no reads, no transaction retries)
+   - one live listener each for conversations / requests / open chat
+     (no duplicate getDocs on top of listeners)
+   - read receipts are batched, deduplicated and backed off
+   - profiles are cached, deduplicated and negatively cached
+   - quota exhaustion pauses background work and informs the user
    ============================================================ */
 
 import { initializeApp } from
@@ -23,7 +31,7 @@ import {
     getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
     addDoc, collection, query, where, orderBy, limit,
     getDocs, onSnapshot, runTransaction, serverTimestamp,
-    writeBatch, arrayUnion, arrayRemove, startAfter
+    writeBatch, arrayUnion, arrayRemove, startAfter, increment
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 
 import {
@@ -51,7 +59,8 @@ const auth = getAuth(app);
 const db = getFirestore(app);
 const rtdb = getDatabase(app);
 
-const PAGE_SIZE = 50;
+/* Every chat open costs up to PAGE_SIZE reads, so keep it modest. */
+const PAGE_SIZE = 30;
 const MAX_MESSAGE_LEN = 2000;
 const MAX_BIO_LEN = 160;
 const MAX_NOTE_LEN = 500;
@@ -65,6 +74,20 @@ const MAX_MEDIA_BYTES = 650 * 1024;
 const MAX_MEDIA_CHARS = 900000;
 const MAX_VOICE_SECONDS = 60;
 const MAX_PHOTO_CHARS = 50000;
+
+/* Usage-control tuning */
+const PROFILE_TTL = 5 * 60 * 1000;        /* reuse a cached profile for profile views */
+const PROFILE_MISS_TTL = 10 * 60 * 1000;  /* remember profiles that do not exist */
+const PROFILE_FAIL_TTL = 60 * 1000;       /* back off after a failed lookup */
+const SEARCH_LIMIT = 20;
+const SEARCH_TTL = 2 * 60 * 1000;
+const SEARCH_DEBOUNCE = 450;
+const SEND_TIMEOUT = 15000;
+const QUOTA_BASE_COOLDOWN = 60 * 1000;
+const QUOTA_MAX_COOLDOWN = 15 * 60 * 1000;
+const MEDIA_FAIL_TTL = 60 * 1000;
+/* Receipts triggered by incoming messages wait briefly so a burst becomes ONE write. */
+const READ_FLUSH_DELAY = 700;
 
 const DEFAULT_ACCENT = '#24262b';
 
@@ -127,17 +150,78 @@ const state = {
 };
 
 const pendingReads = new Set();
+const unreadToClear = new Set();   /* conversation ids whose unreadCounts.<me> must be reset */
 const likeBusy = new Set();
-const requestNotes = new Map();   /* requestId -> [note, ...] (notes I received) */
-const noteDrafts = new Map();     /* userId -> unsent request note */
+const respondBusy = new Set();
+const requestNotes = new Map();    /* requestId -> [note, ...] (notes I received) */
+const noteStamps = new Map();      /* requestId -> updatedAt stamp the notes were fetched for */
+const noteLoading = new Set();
+const noteDrafts = new Map();      /* userId -> unsent request note */
+const usernameHints = new Map();   /* uid -> username, taken from conversation.memberUsernames */
+
+const profileFetchedAt = new Map();
+const profilePromises = new Map();
+const profileMisses = new Map();   /* uid -> retry-after timestamp */
+
+const searchCache = new Map();
+
+/* Read-usage meter (diagnostics only, no Firebase calls).
+   In the browser console run murmurUsage() for a per-source table and
+   murmurUsageReset() to start a fresh measurement. Figures are ESTIMATES of
+   documents delivered by this client; reads caused by security-rule get()/exists()
+   calls and by the Firebase console are not visible here. */
+const usage = new Map();
+
+function countReads(source, n = 1) {
+    usage.set(source, (usage.get(source) || 0) + n);
+}
+
+function countSnapshot(source, snapshot) {
+    if (snapshot.metadata.hasPendingWrites) return; /* local echo of our own write */
+
+    countReads(source, snapshot.docChanges().length || (snapshot.empty ? 1 : 0));
+}
+
+window.murmurUsage = () => {
+    const rows = [...usage.entries()]
+        .map(([source, reads]) => ({ source, reads }))
+        .sort((a, b) => b.reads - a.reads);
+
+    rows.push({
+        source: 'TOTAL (estimate)',
+        reads: rows.reduce((n, row) => n + row.reads, 0)
+    });
+
+    console.table(rows);
+    return rows;
+};
+
+window.murmurUsageReset = () => usage.clear();
+
+let incomingDocs = [];
+let outgoingDocs = [];
 let requestBusy = false;
 let searchTimer = null;
-let reqTimer = null;
+let presenceTimer = null;
+let pendingOpenId = null;
+let pendingOpenTimer = null;
+let shownProfileOnline = null;
+let olderLoading = false;
+
+/* read-receipt flushing */
+let readFlushTimer = null;
+let readFlushBusy = false;
+let readFlushAgain = false;
+let readBackoffUntil = 0;
+let readFailures = 0;
 
 /* media caches (object URLs live only in this session) */
 const mediaPromises = new Map();
 const mediaUrls = new Map();
+const mediaFailures = new Map();
 const audioEls = new Map();
+const lazyLoaders = new Map();
+let mediaObserver = null;
 let attachThumbUrl = null;
 
 /* Error to show on the login screen after a failed startup (teardown clears the form). */
@@ -195,7 +279,7 @@ function cleanText(value, max) {
 }
 
 function usernameOf(uid) {
-    return state.profiles.get(uid)?.username || 'unknown';
+    return state.profiles.get(uid)?.username || usernameHints.get(uid) || 'unknown';
 }
 
 function getConv(id) {
@@ -218,6 +302,10 @@ function convTitle(conv) {
     return conv.other_username || usernameOf(otherMember(conv));
 }
 
+function stampOf(value) {
+    return value && typeof value.toMillis === 'function' ? value.toMillis() : 0;
+}
+
 function cacheProfile(profile) {
     if (!profile?.id) return;
 
@@ -225,21 +313,50 @@ function cacheProfile(profile) {
         ...(state.profiles.get(profile.id) || {}),
         ...profile
     });
+
+    profileFetchedAt.set(profile.id, Date.now());
+    profileMisses.delete(profile.id);
+}
+
+/* One in-flight read per profile; failures and missing profiles are remembered. */
+function fetchProfile(id) {
+    if (profilePromises.has(id)) return profilePromises.get(id);
+
+    const promise = (async () => {
+        try {
+            const snap = await getDoc(doc(db, 'users', id));
+            countReads('getDoc: profile lookup');
+
+            if (snap.exists()) {
+                cacheProfile({ id, ...snap.data() });
+            } else {
+                profileMisses.set(id, Date.now() + PROFILE_MISS_TTL);
+            }
+        } catch (error) {
+            profileMisses.set(id, Date.now() + PROFILE_FAIL_TTL);
+
+            if (!noteQuotaError(error)) console.error('Profile lookup:', error);
+        } finally {
+            profilePromises.delete(id);
+        }
+    })();
+
+    profilePromises.set(id, promise);
+    return promise;
 }
 
 async function ensureProfiles(ids) {
-    const missing = [...new Set(ids)].filter(
-        id => id && !state.profiles.has(id)
+    const now = Date.now();
+
+    const missing = [...new Set(ids)].filter(id =>
+        id &&
+        !state.profiles.has(id) &&
+        !((profileMisses.get(id) || 0) > now)
     );
 
-    await Promise.all(missing.map(async id => {
-        try {
-            const snap = await getDoc(doc(db, 'users', id));
-            if (snap.exists()) cacheProfile({ id, ...snap.data() });
-        } catch (error) {
-            console.error('Profile lookup:', error);
-        }
-    }));
+    if (!missing.length || quotaBlocked()) return;
+
+    await Promise.all(missing.map(fetchProfile));
 }
 
 function dateValue(value) {
@@ -375,6 +492,116 @@ function confirmDialog({
     });
 }
 
+/* -------------------- Quota handling -------------------- */
+
+const quota = {
+    until: 0,
+    level: 0,
+    timer: null,
+    banner: null
+};
+
+function isQuotaError(error) {
+    const code = String(error?.code || '');
+    const message = String(error?.message || '');
+
+    return code.includes('resource-exhausted') ||
+        /quota exceeded|resource.exhausted/i.test(message);
+}
+
+function quotaBlocked() {
+    return Date.now() < quota.until;
+}
+
+function showQuotaBanner() {
+    if (!quota.banner) {
+        quota.banner = el('div', {
+            id: 'quota-banner',
+            class: 'composer-note',
+            role: 'alert'
+        });
+
+        Object.assign(quota.banner.style, {
+            position: 'fixed',
+            top: 'calc(10px + env(safe-area-inset-top))',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: '60',
+            maxWidth: 'min(460px, 92vw)',
+            margin: '0',
+            textAlign: 'center',
+            boxShadow: '0 6px 20px rgba(0,0,0,.18)'
+        });
+
+        document.body.append(quota.banner);
+    }
+
+    quota.banner.textContent =
+        'Murmur has reached its free daily Firebase limit. Sending and loading may fail or be delayed until the limit resets (daily). Background updates are paused.';
+
+    quota.banner.hidden = false;
+}
+
+function hideQuotaBanner() {
+    if (quota.banner) quota.banner.hidden = true;
+}
+
+/* Returns true when the error was a quota error (and has been handled). */
+function noteQuotaError(error) {
+    if (!isQuotaError(error)) return false;
+
+    const wasBlocked = quotaBlocked();
+    const cooldown = Math.min(
+        QUOTA_MAX_COOLDOWN,
+        QUOTA_BASE_COOLDOWN * 2 ** quota.level
+    );
+
+    quota.level = Math.min(quota.level + 1, 6);
+    quota.until = Date.now() + cooldown;
+
+    showQuotaBanner();
+
+    if (!wasBlocked) {
+        toast('Firebase free limit reached. Some features are paused.', 'error');
+    }
+
+    clearTimeout(quota.timer);
+    quota.timer = setTimeout(onQuotaCooldownEnd, cooldown);
+
+    return true;
+}
+
+function quotaRecovered() {
+    if (quotaBlocked()) return;
+
+    quota.level = 0;
+    hideQuotaBanner();
+}
+
+function onQuotaCooldownEnd() {
+    quota.timer = null;
+    hideQuotaBanner();
+
+    if (!state.me) return;
+
+    scheduleReadFlush(500);
+
+    if (state.tab === 'requests') loadMissingNotes().catch(console.error);
+    if (state.tab === 'people') schedulePresenceRender();
+}
+
+/* Toast for a failed user action; quota errors get their own message. */
+function failToast(error, fallback) {
+    console.error(error);
+
+    if (noteQuotaError(error)) {
+        toast('Firebase daily limit reached. Please try again later.', 'error');
+        return;
+    }
+
+    toast(fallback, 'error');
+}
+
 /* -------------------- Binary helpers -------------------- */
 
 function blobToBase64(blob) {
@@ -498,6 +725,8 @@ function attachMedia(convId, msgId, mime) {
                 doc(db, 'conversations', convId, 'media', msgId)
             );
 
+            countReads('getDoc: media');
+
             if (!snap.exists()) throw new Error('Media missing');
 
             const blob = base64ToBlob(snap.data().data, mime);
@@ -530,9 +759,39 @@ function clearMediaCaches() {
 
     audioEls.clear();
 
+    mediaObserver?.disconnect();
+    lazyLoaders.clear();
+
     mediaUrls.forEach(url => URL.revokeObjectURL(url));
     mediaUrls.clear();
     mediaPromises.clear();
+    mediaFailures.clear();
+}
+
+/* Loads media only when its placeholder scrolls near the viewport. */
+function observeLazy(node, load) {
+    if (!('IntersectionObserver' in window)) {
+        load();
+        return;
+    }
+
+    if (!mediaObserver) {
+        mediaObserver = new IntersectionObserver(entries => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+
+                mediaObserver.unobserve(entry.target);
+
+                const fn = lazyLoaders.get(entry.target);
+                lazyLoaders.delete(entry.target);
+
+                if (fn) fn();
+            }
+        }, { root: $('#message-list'), rootMargin: '300px' });
+    }
+
+    lazyLoaders.set(node, load);
+    mediaObserver.observe(node);
 }
 
 /* -------------------- Screens -------------------- */
@@ -548,13 +807,17 @@ function showApp() {
 }
 
 function stopMessageListener() {
+    const wasTyping = state.typingActive || Boolean(state.typingTimer);
+    const convId = state.activeConvId;
+
     if (state.messageUnsub) {
         state.messageUnsub();
         state.messageUnsub = null;
     }
 
     stopTypingListeners();
-    clearTypingStatus();
+
+    if (wasTyping) clearTypingStatus(convId);
 }
 
 function showView(name) {
@@ -598,6 +861,11 @@ function switchTab(tab) {
 
     $('#side-title').textContent = TAB_TITLES[tab] || 'Murmur';
     $('#btn-new-group').hidden = tab !== 'chats';
+
+    if (state.me) {
+        if (tab === 'people') schedulePresenceRender();
+        if (tab === 'requests') loadMissingNotes().catch(console.error);
+    }
 }
 
 /* -------------------- Authentication -------------------- */
@@ -669,6 +937,10 @@ function friendlyAuthError(error) {
         return 'Network error. Check your internet connection.';
     }
 
+    if (isQuotaError(error)) {
+        return 'The free Firebase daily limit has been reached. Please try again later.';
+    }
+
     console.error('Authentication error:', error);
     return 'Something went wrong. Please try again.';
 }
@@ -730,6 +1002,7 @@ async function submitAuth(event) {
                     const userRef = doc(db, 'users', uid);
 
                     const usernameSnap = await transaction.get(usernameRef);
+                    countReads('transaction: register');
 
                     if (usernameSnap.exists()) {
                         throw new Error('USERNAME_TAKEN');
@@ -747,7 +1020,7 @@ async function submitAuth(event) {
                         bio: '',
                         createdAt: serverTimestamp()
                     });
-                });
+                }, { maxAttempts: 3 });
             } catch (error) {
                 await deleteUser(credential.user).catch(console.error);
                 throw error;
@@ -780,7 +1053,7 @@ async function logout() {
     const uid = state.me?.id;
 
     try {
-        if (state.activeConvId && uid) {
+        if (state.activeConvId && uid && state.typingActive) {
             await set(ref(rtdb, `typing/${state.activeConvId}/${uid}`), {
                 isTyping: false,
                 lastChanged: Date.now()
@@ -809,6 +1082,7 @@ async function startApp(user) {
 
     try {
         const snap = await getDoc(doc(db, 'users', user.uid));
+        countReads('getDoc: own profile at login');
 
         if (!snap.exists()) {
             throw new Error('Profile not found.');
@@ -822,12 +1096,12 @@ async function startApp(user) {
         cacheProfile(state.me);
         renderMe();
 
-        await loadBlocks();
-        await loadChatSettings();
-        await loadRequests();
-        await loadConversations();
+        /* Blocks must be known before the request listeners deliver their first data. */
+        await Promise.all([loadBlocks(), loadChatSettings()]);
 
-        subscribeRealtime();
+        /* Conversations and requests are loaded ONLY by their live listeners.
+           The returned promise resolves after the first conversations snapshot. */
+        await subscribeRealtime();
         startPresence();
 
         $('#auth-password').value = '';
@@ -841,8 +1115,9 @@ async function startApp(user) {
         console.error('App startup:', error);
 
         /* teardown() resets the login form, so remember the message for it. */
-        startupError =
-            'Could not load your account. Check your database rules.';
+        startupError = isQuotaError(error)
+            ? 'The free Firebase daily limit has been reached. Please try again later.'
+            : 'Could not load your account. Check your database rules.';
 
         await signOut(auth).catch(console.error);
 
@@ -884,12 +1159,34 @@ function teardown() {
     clearMediaCaches();
 
     clearTimeout(searchTimer);
-    clearTimeout(reqTimer);
+    clearTimeout(presenceTimer);
+    clearTimeout(readFlushTimer);
+    clearTimeout(pendingOpenTimer);
+
     pendingReads.clear();
+    unreadToClear.clear();
     likeBusy.clear();
+    respondBusy.clear();
     requestNotes.clear();
+    noteStamps.clear();
+    noteLoading.clear();
     noteDrafts.clear();
+    usernameHints.clear();
+    profileFetchedAt.clear();
+    profilePromises.clear();
+    profileMisses.clear();
+    searchCache.clear();
+
+    incomingDocs = [];
+    outgoingDocs = [];
     requestBusy = false;
+    pendingOpenId = null;
+    shownProfileOnline = null;
+    olderLoading = false;
+    readFlushBusy = false;
+    readFlushAgain = false;
+    readBackoffUntil = 0;
+    readFailures = 0;
 
     Object.assign(state, {
         me: null,
@@ -942,6 +1239,8 @@ async function loadBlocks() {
         collection(db, 'users', state.me.id, 'blocked')
     );
 
+    countReads('getDocs: blocked list', Math.max(1, snap.size));
+
     state.blocked = new Set(snap.docs.map(d => d.id));
 }
 
@@ -952,6 +1251,8 @@ async function loadChatSettings() {
             collection(db, 'users', state.me.id, 'chatSettings')
         );
 
+        countReads('getDocs: chat settings', Math.max(1, snap.size));
+
         state.chatSettings = new Map(snap.docs.map(d => [d.id, d.data()]));
     } catch (error) {
         console.error('Chat settings:', error);
@@ -959,46 +1260,61 @@ async function loadChatSettings() {
     }
 }
 
-async function loadRequests() {
-    if (!state.me) return;
+/* Requests are built from the live listener snapshots; no extra queries. */
+function rebuildRequests() {
+    state.incoming = incomingDocs.filter(r => !state.blocked.has(r.fromUid));
+    state.outgoing = outgoingDocs.filter(r => r.status !== 'accepted');
+
+    renderRequests();
+    updateBadges();
+    refreshProfileView();
+}
+
+async function afterRequestsChanged() {
+    const me = state.me?.id;
+    if (!me) return;
+
+    rebuildRequests();
+
+    const ids = [
+        ...state.incoming.map(r => r.fromUid),
+        ...state.outgoing.map(r => r.toUid)
+    ];
+
+    const needProfiles = ids.some(id =>
+        id && !state.profiles.has(id) &&
+        !((profileMisses.get(id) || 0) > Date.now())
+    );
+
+    if (needProfiles) {
+        await ensureProfiles(ids);
+
+        if (state.me?.id !== me) return;
+
+        rebuildRequests();
+    }
+
+    loadMissingNotes().catch(console.error);
+}
+
+/* Notes are only fetched while the Requests tab is open, once per request version. */
+async function loadMissingNotes() {
+    if (!state.me || state.tab !== 'requests' || quotaBlocked()) return;
 
     const me = state.me.id;
 
-    const [incomingSnap, outgoingSnap] = await Promise.all([
-        getDocs(query(
-            collection(db, 'dmRequests'),
-            where('toUid', '==', me),
-            where('status', '==', 'pending'),
-            limit(100)
-        )),
-        getDocs(query(
-            collection(db, 'dmRequests'),
-            where('fromUid', '==', me),
-            limit(100)
-        ))
-    ]);
+    const todo = state.incoming.filter(r =>
+        noteStamps.get(r.id) !== stampOf(r.updatedAt) &&
+        !noteLoading.has(r.id)
+    );
 
-    if (state.me?.id !== me) return;
+    if (!todo.length) return;
 
-    state.incoming = incomingSnap.docs
-        .map(d => ({ id: d.id, ...d.data() }))
-        .filter(r => !state.blocked.has(r.fromUid));
+    await Promise.all(todo.map(async r => {
+        const stamp = stampOf(r.updatedAt);
 
-    state.outgoing = outgoingSnap.docs
-        .map(d => ({ id: d.id, ...d.data() }))
-        .filter(r => r.status !== 'accepted');
+        noteLoading.add(r.id);
 
-    await ensureProfiles([
-        ...state.incoming.map(r => r.fromUid),
-        ...state.outgoing.map(r => r.toUid)
-    ]);
-
-    if (state.me?.id !== me) return;
-
-    /* Notes the sender attached to a request. Non-fatal if they cannot be read. */
-    const notes = new Map();
-
-    await Promise.all(state.incoming.map(async r => {
         try {
             const s = await getDocs(query(
                 collection(db, 'dmRequests', r.id, 'messages'),
@@ -1006,33 +1322,36 @@ async function loadRequests() {
                 limit(3)
             ));
 
-            notes.set(r.id, s.docs.map(d => String(d.data().body || '')));
+            if (state.me?.id !== me) return;
+
+            countReads('getDocs: request notes', Math.max(1, s.size));
+
+            requestNotes.set(r.id, s.docs.map(d => String(d.data().body || '')));
+            noteStamps.set(r.id, stamp);
+
         } catch (error) {
-            console.error('Request notes:', error);
+            /* Non-fatal. Do not retry until the request changes (quota errors retry later). */
+            if (!noteQuotaError(error)) {
+                console.error('Request notes:', error);
+                noteStamps.set(r.id, stamp);
+            }
+
+        } finally {
+            noteLoading.delete(r.id);
         }
     }));
 
-    if (state.me?.id !== me) return;
-
-    requestNotes.clear();
-    notes.forEach((value, key) => requestNotes.set(key, value));
-
-    renderRequests();
-    updateBadges();
-    refreshProfileView();
-}
-
-/* Debounce so the two request listeners don't each re-run both queries. */
-function refreshRequests() {
-    clearTimeout(reqTimer);
-
-    reqTimer = setTimeout(() => {
-        if (state.me) loadRequests().catch(console.error);
-    }, 150);
+    if (state.me?.id === me) renderRequests();
 }
 
 function normalizeConversation(d, me) {
-    const data = d.data();
+    const data = d.data({ serverTimestamps: 'estimate' });
+
+    if (data.memberUsernames && typeof data.memberUsernames === 'object') {
+        for (const [uid, name] of Object.entries(data.memberUsernames)) {
+            if (typeof name === 'string' && name) usernameHints.set(uid, name);
+        }
+    }
 
     const otherUid = data.type === 'dm'
         ? data.memberIds.find(id => id !== me)
@@ -1058,26 +1377,6 @@ function sortConversations() {
     );
 }
 
-async function loadConversations() {
-    const snap = await getDocs(query(
-        collection(db, 'conversations'),
-        where('memberIds', 'array-contains', state.me.id),
-        limit(100)
-    ));
-
-    state.conversations = snap.docs.map(d =>
-        normalizeConversation(d, state.me.id)
-    );
-
-    sortConversations();
-
-    const ids = state.conversations.flatMap(c => c.memberIds || []);
-    await ensureProfiles(ids);
-
-    renderConversations();
-    updateBadges();
-}
-
 /* -------------------- Messages and pagination -------------------- */
 
 function mapMessage(id, data, convId) {
@@ -1100,6 +1399,7 @@ function mapMessage(id, data, convId) {
     };
 }
 
+/* Used only for "Load earlier messages"; the newest page comes from the live listener. */
 async function fetchMessages(convId, cursor = null) {
     const messagesRef = collection(
         db,
@@ -1116,6 +1416,8 @@ async function fetchMessages(convId, cursor = null) {
 
     const snap = await getDocs(query(messagesRef, ...constraints));
 
+    countReads('getDocs: older messages', Math.max(1, snap.size));
+
     const hasMore = snap.docs.length > PAGE_SIZE;
     const pageDocs = snap.docs.slice(0, PAGE_SIZE);
 
@@ -1124,10 +1426,8 @@ async function fetchMessages(convId, cursor = null) {
         : null;
 
     const rows = pageDocs
-        .map(d => mapMessage(d.id, d.data(), convId))
+        .map(d => mapMessage(d.id, d.data({ serverTimestamps: 'estimate' }), convId))
         .reverse();
-
-    await ensureProfiles(rows.map(m => m.sender_id));
 
     return {
         rows,
@@ -1254,7 +1554,7 @@ function renderOnlineList() {
     ul.replaceChildren();
 
     const ids = [...state.online]
-        .filter(id => id !== state.me.id)
+        .filter(id => id !== state.me.id && state.profiles.has(id))
         .sort((a, b) => usernameOf(a).localeCompare(usernameOf(b)));
 
     $('#online-count').textContent = ids.length ? `(${ids.length})` : '';
@@ -1294,9 +1594,11 @@ function renderRequests() {
             ),
             el('span', { class: 'row-actions' },
                 btn('Accept', 'small primary',
-                    () => respondRequest(request.id, true)),
+                    () => respondRequest(request.id, true),
+                    respondBusy.has(request.id)),
                 btn('Decline', 'small',
-                    () => respondRequest(request.id, false))
+                    () => respondRequest(request.id, false),
+                    respondBusy.has(request.id))
             )
         ));
     }
@@ -1346,7 +1648,30 @@ function updateBadges() {
 
 function onSearchInput() {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(runSearch, 300);
+    searchTimer = setTimeout(runSearch, SEARCH_DEBOUNCE);
+}
+
+/* Serve from cache, or narrow a complete shorter-prefix result locally. */
+function cachedSearch(term) {
+    const now = Date.now();
+    const hit = searchCache.get(term);
+
+    if (hit && now - hit.at < SEARCH_TTL) return hit.results;
+
+    for (let len = term.length - 1; len >= 1; len--) {
+        const prefix = searchCache.get(term.slice(0, len));
+
+        if (prefix && prefix.complete && now - prefix.at < SEARCH_TTL) {
+            const results = prefix.results.filter(p =>
+                String(p.usernameLower || '').startsWith(term)
+            );
+
+            searchCache.set(term, { at: prefix.at, results, complete: true });
+            return results;
+        }
+    }
+
+    return null;
 }
 
 async function runSearch() {
@@ -1365,42 +1690,64 @@ async function runSearch() {
         return;
     }
 
-    try {
-        const snap = await getDocs(query(
-            collection(db, 'users'),
-            where('usernameLower', '>=', term),
-            where('usernameLower', '<=', term + '\uf8ff'),
-            orderBy('usernameLower'),
-            limit(20)
-        ));
+    let found = cachedSearch(term);
 
-        if (seq !== state.searchSeq || !state.me) return;
+    if (!found) {
+        if (quotaBlocked()) {
+            toast('Search is paused: the free Firebase limit was reached.', 'error');
+            return;
+        }
 
-        const results = snap.docs
-            .map(d => ({ id: d.id, ...d.data() }))
-            .filter(p => p.id !== state.me.id);
-
-        const ul = $('#search-results');
-        ul.replaceChildren();
-
-        wrap.hidden = false;
-        $('#search-empty').hidden = results.length > 0;
-
-        results.forEach(profile => {
-            cacheProfile(profile);
-
-            ul.append(userRow(
-                profile.id,
-                profile.username,
-                profile.bio,
-                state.online.has(profile.id)
+        try {
+            const snap = await getDocs(query(
+                collection(db, 'users'),
+                where('usernameLower', '>=', term),
+                where('usernameLower', '<=', term + '\uf8ff'),
+                orderBy('usernameLower'),
+                limit(SEARCH_LIMIT)
             ));
-        });
 
-    } catch (error) {
-        console.error(error);
-        if (state.me) toast('Search failed. Check Firestore rules.', 'error');
+            countReads('getDocs: user search', Math.max(1, snap.size));
+
+            found = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+
+            searchCache.set(term, {
+                at: Date.now(),
+                results: found,
+                complete: snap.size < SEARCH_LIMIT
+            });
+
+        } catch (error) {
+            console.error(error);
+
+            if (state.me && !noteQuotaError(error)) {
+                toast('Search failed. Check Firestore rules.', 'error');
+            }
+
+            return;
+        }
     }
+
+    if (seq !== state.searchSeq || !state.me) return;
+
+    const results = found.filter(p => p.id !== state.me.id);
+
+    const ul = $('#search-results');
+    ul.replaceChildren();
+
+    wrap.hidden = false;
+    $('#search-empty').hidden = results.length > 0;
+
+    results.forEach(profile => {
+        cacheProfile(profile);
+
+        ul.append(userRow(
+            profile.id,
+            profile.username,
+            profile.bio,
+            state.online.has(profile.id)
+        ));
+    });
 }
 
 /* -------------------- Chat customization -------------------- */
@@ -1477,6 +1824,10 @@ async function saveChatSettings(patch) {
 
     const next = { ...settingsFor(id), ...patch };
 
+    /* Nothing changed: skip the write. */
+    const current = settingsFor(id);
+    if (next.accent === current.accent && next.wallpaper === current.wallpaper) return;
+
     state.chatSettings.set(id, next);
 
     applyChatSettings();
@@ -1489,14 +1840,15 @@ async function saveChatSettings(patch) {
             updatedAt: serverTimestamp()
         });
     } catch (error) {
-        console.error(error);
-        toast('Could not save chat style.', 'error');
+        failToast(error, 'Could not save chat style.');
     }
 }
 
 async function resetChatSettings() {
     const id = state.activeConvId;
     if (!id || !state.me) return;
+
+    if (!state.chatSettings.has(id)) return;
 
     state.chatSettings.delete(id);
 
@@ -1506,8 +1858,7 @@ async function resetChatSettings() {
     try {
         await deleteDoc(doc(db, 'users', state.me.id, 'chatSettings', id));
     } catch (error) {
-        console.error(error);
-        toast('Could not reset chat style.', 'error');
+        failToast(error, 'Could not reset chat style.');
     }
 }
 
@@ -1517,6 +1868,12 @@ async function openConversation(id) {
     const conv = getConv(id);
     if (!conv) return;
 
+    /* Already open and live: do not resubscribe (that would re-read the whole page). */
+    if (state.activeConvId === id && state.messageUnsub) {
+        showView('chat');
+        return;
+    }
+
     stopMessageListener();
     resetComposerState();
 
@@ -1525,6 +1882,9 @@ async function openConversation(id) {
     state.profileView = null;
     state.groupMembers = [];
     state.typingUsers.clear();
+
+    /* A fresh bucket is built from the listener's first snapshot. */
+    state.msgs.delete(id);
 
     showView('chat');
     renderConversations();
@@ -1536,40 +1896,18 @@ async function openConversation(id) {
         el('p', { class: 'empty-note', text: 'Loading…' })
     );
 
-    try {
-        const result = await fetchMessages(id);
+    subscribeMessages(id);
+    subscribeTyping(id);
 
-        if (state.activeConvId !== id) return;
+    markRead(id);
 
-        result.rows.forEach(m => state.seen.add(m.id));
-
-        state.msgs.set(id, {
-            items: result.rows,
-            hasMore: result.hasMore,
-            cursor: result.cursor
-        });
-
-        renderMessages();
-        scrollToBottom();
-
-        subscribeMessages(id);
-        subscribeTyping(id);
-
-        await markRead(id);
-
-        if (conv.type === 'group') {
-            await loadGroupMembers(id);
-
+    if (conv.type === 'group') {
+        loadGroupMembers(id).then(() => {
             if (state.activeConvId === id) {
                 updateChatHeader();
                 renderGroupInfo();
             }
-        }
-
-    } catch (error) {
-        console.error(error);
-        toast('Could not load messages.', 'error');
-        return;
+        }).catch(console.error);
     }
 
     if (!window.matchMedia('(pointer: coarse)').matches) {
@@ -1724,16 +2062,40 @@ function renderAttachment(convId, message) {
 
         const imageMime = mime.startsWith('image/') ? mime : 'image/jpeg';
 
+        const showFail = () => {
+            holder.classList.remove('loaded');
+
+            holder.replaceChildren(
+                el('span', { class: 'att-fail', text: 'Image unavailable. Tap to retry.' })
+            );
+
+            holder.onclick = () => {
+                mediaFailures.delete(key);
+                holder.onclick = null;
+                holder.replaceChildren(img);
+                start();
+            };
+        };
+
+        const start = () => {
+            if ((mediaFailures.get(key) || 0) > Date.now()) {
+                showFail();
+                return;
+            }
+
+            attachMedia(convId, message.id, imageMime)
+                .then(show)
+                .catch(error => {
+                    noteQuotaError(error);
+                    mediaFailures.set(key, Date.now() + MEDIA_FAIL_TTL);
+                    showFail();
+                });
+        };
+
         if (mediaUrls.has(key)) {
             show(mediaUrls.get(key));
         } else {
-            attachMedia(convId, message.id, imageMime)
-                .then(show)
-                .catch(() => {
-                    holder.replaceChildren(
-                        el('span', { class: 'att-fail', text: 'Image unavailable' })
-                    );
-                });
+            observeLazy(holder, start);
         }
 
         return holder;
@@ -1772,9 +2134,8 @@ function renderAttachment(convId, message) {
                 audio.play().catch(() => { /* user can press play */ });
 
             } catch (error) {
-                console.error(error);
                 play.disabled = false;
-                toast('Could not load the voice message.', 'error');
+                failToast(error, 'Could not load the voice message.');
             }
         });
 
@@ -1814,8 +2175,7 @@ function renderAttachment(convId, message) {
             link.remove();
 
         } catch (error) {
-            console.error(error);
-            toast('Could not download the file.', 'error');
+            failToast(error, 'Could not download the file.');
 
         } finally {
             fileBtn.disabled = false;
@@ -1846,8 +2206,7 @@ async function toggleLike(message) {
             { likes: liked ? arrayRemove(state.me.id) : arrayUnion(state.me.id) }
         );
     } catch (error) {
-        console.error(error);
-        toast('Could not update like.', 'error');
+        failToast(error, 'Could not update like.');
     } finally {
         likeBusy.delete(message.id);
     }
@@ -1892,6 +2251,10 @@ function renderMessages() {
     /* Rebuilding the list resets scroll and pauses audio, so remember both. */
     const prevTop = box.scrollTop;
     const playing = [...audioEls.values()].filter(a => !a.paused && !a.ended);
+
+    /* Old placeholders are about to be discarded. */
+    mediaObserver?.disconnect();
+    lazyLoaders.clear();
 
     box.replaceChildren();
 
@@ -2047,86 +2410,169 @@ async function loadOlder() {
     const id = state.activeConvId;
     const bucket = state.msgs.get(id);
 
+    if (olderLoading) return;
     if (!bucket?.items.length || !bucket.hasMore || !bucket.cursor) return;
+
+    if (quotaBlocked()) {
+        toast('Loading older messages is paused: the free Firebase limit was reached.', 'error');
+        return;
+    }
 
     const box = $('#message-list');
     const oldHeight = box.scrollHeight;
+
+    olderLoading = true;
 
     try {
         const result = await fetchMessages(id, bucket.cursor);
 
         if (state.activeConvId !== id) return;
 
-        const existingIds = new Set(bucket.items.map(m => m.id));
+        const current = state.msgs.get(id) || bucket;
+        const existingIds = new Set(current.items.map(m => m.id));
         const olderRows = result.rows.filter(m => !existingIds.has(m.id));
 
         olderRows.forEach(m => state.seen.add(m.id));
 
-        bucket.items = [...olderRows, ...bucket.items];
-        bucket.hasMore = result.hasMore;
-        bucket.cursor = result.cursor;
+        current.items = [...olderRows, ...current.items];
+        current.hasMore = result.hasMore;
+        current.cursor = result.cursor;
 
         renderMessages();
 
         box.scrollTop = box.scrollHeight - oldHeight;
 
-        await markMessagesRead(id);
+        scheduleReadFlush();
 
     } catch (error) {
-        console.error(error);
-        toast('Could not load earlier messages.', 'error');
+        failToast(error, 'Could not load earlier messages.');
+
+    } finally {
+        olderLoading = false;
     }
 }
 
 /* -------------------- Read receipts -------------------- */
 
-/* pendingReads prevents duplicate writes while earlier ones are in flight. */
-async function markMessagesRead(convId) {
-    const bucket = state.msgs.get(convId);
+function scheduleReadFlush(delay = 250) {
+    clearTimeout(readFlushTimer);
 
-    if (!bucket || !state.me || state.activeConvId !== convId) return;
+    readFlushTimer = setTimeout(() => {
+        flushReads().catch(console.error);
+    }, delay);
+}
+
+/* One batched write per flush: every unread message from others plus the
+   conversation's unread counter. Already-recorded receipts are never rewritten,
+   writes in flight are never duplicated, and failures back off exponentially. */
+async function flushReads() {
+    const convId = state.activeConvId;
+
+    if (!convId || !state.me) return;
     if (document.visibilityState !== 'visible') return;
 
-    const unreadMessages = bucket.items.filter(message =>
-        message.sender_id !== state.me.id &&
-        !message.readBy?.includes(state.me.id) &&
+    if (quotaBlocked()) return; /* resumed by onQuotaCooldownEnd */
+
+    const wait = readBackoffUntil - Date.now();
+
+    if (wait > 0) {
+        scheduleReadFlush(wait + 50);
+        return;
+    }
+
+    if (readFlushBusy) {
+        readFlushAgain = true;
+        return;
+    }
+
+    const me = state.me.id;
+    const bucket = state.msgs.get(convId);
+
+    const unreadMessages = (bucket?.items || []).filter(message =>
+        message.sender_id !== me &&
+        !message.readBy?.includes(me) &&
         !pendingReads.has(message.id)
     );
 
-    await Promise.all(unreadMessages.map(async message => {
-        pendingReads.add(message.id);
+    const clearCount = unreadToClear.has(convId);
 
-        try {
-            await updateDoc(
+    if (!unreadMessages.length && !clearCount) return;
+
+    readFlushBusy = true;
+
+    unreadMessages.forEach(message => pendingReads.add(message.id));
+    unreadToClear.delete(convId);
+
+    try {
+        let batch = writeBatch(db);
+        let ops = 0;
+
+        for (const message of unreadMessages) {
+            batch.update(
                 doc(db, 'conversations', convId, 'messages', message.id),
-                { readBy: arrayUnion(state.me.id) }
+                { readBy: arrayUnion(me) }
             );
-        } catch (error) {
-            pendingReads.delete(message.id);
-            console.error('Read receipt update:', error);
+
+            ops++;
+
+            if (ops >= 400) {
+                await batch.commit();
+                batch = writeBatch(db);
+                ops = 0;
+            }
         }
-    }));
+
+        if (clearCount) {
+            batch.update(doc(db, 'conversations', convId), {
+                [`unreadCounts.${me}`]: 0
+            });
+
+            ops++;
+        }
+
+        if (ops) await batch.commit();
+
+        readFailures = 0;
+        quotaRecovered();
+
+    } catch (error) {
+        unreadMessages.forEach(message => pendingReads.delete(message.id));
+        if (clearCount) unreadToClear.add(convId);
+
+        readFailures++;
+
+        readBackoffUntil = Date.now() +
+            Math.min(10 * 60 * 1000, 30000 * 2 ** Math.min(readFailures - 1, 5));
+
+        if (!noteQuotaError(error)) {
+            console.error('Read receipt update:', error);
+            scheduleReadFlush(readBackoffUntil - Date.now() + 50);
+        }
+
+    } finally {
+        readFlushBusy = false;
+
+        if (readFlushAgain) {
+            readFlushAgain = false;
+            scheduleReadFlush(300);
+        }
+    }
 }
 
-async function markRead(convId) {
+/* Clears the unread badge locally and queues one batched write (only if needed). */
+function markRead(convId) {
     const conv = getConv(convId);
     if (!conv || !state.me) return;
 
-    conv.unread = 0;
+    if (conv.unread > 0) {
+        unreadToClear.add(convId);
+        conv.unread = 0;
 
-    renderConversations();
-    updateBadges();
-
-    try {
-        await updateDoc(doc(db, 'conversations', convId), {
-            [`unreadCounts.${state.me.id}`]: 0
-        });
-
-        await markMessagesRead(convId);
-
-    } catch (error) {
-        console.error('Mark read:', error);
+        renderConversations();
+        updateBadges();
     }
+
+    scheduleReadFlush(0);
 }
 
 /* -------------------- Reply, attachments, voice -------------------- */
@@ -2420,6 +2866,11 @@ function resetComposerState() {
 
 /* -------------------- Send messages -------------------- */
 
+/* One atomic batch, no reads and no SDK transaction retries:
+   - the message (and media) document ids are generated up front, so a
+     commit can never create a duplicate;
+   - unread counters use increment(), so concurrent senders cannot lose counts;
+   - the sender's own counter is reset to 0 in the same write. */
 async function deliver(body, att) {
     const conv = getConv(state.activeConvId);
 
@@ -2427,6 +2878,13 @@ async function deliver(body, att) {
 
     if (conv.type === 'dm' && state.blocked.has(conv.other_user_id)) {
         toast('You cannot message this user.', 'error');
+        return false;
+    }
+
+    const me = state.me.id;
+
+    if (!conv.memberIds?.includes(me)) {
+        toast('You are no longer a member of this chat.', 'error');
         return false;
     }
 
@@ -2455,77 +2913,85 @@ async function deliver(body, att) {
             'messages'
         ));
 
-        const mediaRef = att
-            ? doc(db, 'conversations', conv.id, 'media', messageRef.id)
-            : null;
-
         const lastMessage = body || (att ? attachmentLabel(att) : '');
 
-        await runTransaction(db, async transaction => {
-            const snap = await transaction.get(convRef);
+        const payload = {
+            senderId: me,
+            body,
+            createdAt: serverTimestamp(),
+            readBy: [me]
+        };
 
-            if (!snap.exists()) {
-                throw new Error('Conversation not found.');
-            }
+        if (reply) {
+            payload.replyTo = {
+                id: reply.id,
+                senderId: reply.senderId,
+                preview: reply.preview
+            };
+        }
 
-            const data = snap.data();
+        const batch = writeBatch(db);
 
-            if (!data.memberIds?.includes(state.me.id)) {
-                throw new Error('You are no longer a member of this chat.');
-            }
-
-            const unreadCounts = { ...(data.unreadCounts || {}) };
-
-            for (const uid of data.memberIds) {
-                if (uid !== state.me.id) {
-                    unreadCounts[uid] = (unreadCounts[uid] || 0) + 1;
-                }
-            }
-
-            unreadCounts[state.me.id] = 0;
-
-            const payload = {
-                senderId: state.me.id,
-                body,
-                createdAt: serverTimestamp(),
-                readBy: [state.me.id]
+        if (att) {
+            payload.attachment = {
+                kind: att.kind,
+                name: att.name,
+                mime: att.mime,
+                size: att.size,
+                duration: att.duration || 0
             };
 
-            if (reply) {
-                payload.replyTo = {
-                    id: reply.id,
-                    senderId: reply.senderId,
-                    preview: reply.preview
-                };
-            }
-
-            if (att) {
-                payload.attachment = {
-                    kind: att.kind,
-                    name: att.name,
-                    mime: att.mime,
-                    size: att.size,
-                    duration: att.duration || 0
-                };
-
-                transaction.set(mediaRef, {
-                    senderId: state.me.id,
-                    data: mediaData,
-                    createdAt: serverTimestamp()
-                });
-            }
-
-            transaction.set(messageRef, payload);
-
-            transaction.update(convRef, {
-                lastMessage,
-                lastMessageAt: serverTimestamp(),
-                lastSenderId: state.me.id,
-                unreadCounts
+            batch.set(doc(db, 'conversations', conv.id, 'media', messageRef.id), {
+                senderId: me,
+                data: mediaData,
+                createdAt: serverTimestamp()
             });
-        });
 
-        if (att) primeMedia(`${conv.id}/${messageRef.id}`, att.blob);
+            /* Cache BEFORE committing: the local snapshot renders the message
+               immediately and must not fetch our own media back from the server. */
+            primeMedia(`${conv.id}/${messageRef.id}`, att.blob);
+        }
+
+        batch.set(messageRef, payload);
+
+        const convUpdate = {
+            lastMessage,
+            lastMessageAt: serverTimestamp(),
+            lastSenderId: me,
+            [`unreadCounts.${me}`]: 0
+        };
+
+        for (const uid of conv.memberIds) {
+            if (uid !== me) convUpdate[`unreadCounts.${uid}`] = increment(1);
+        }
+
+        batch.update(convRef, convUpdate);
+
+        const commit = batch.commit();
+        commit.catch(() => { /* handled below */ });
+
+        const outcome = await Promise.race([
+            commit.then(() => 'ok'),
+            new Promise(resolve => setTimeout(() => resolve('timeout'), SEND_TIMEOUT))
+        ]);
+
+        if (outcome === 'timeout') {
+            /* The SDK keeps the write queued. Treat it as sent so the user does not
+               resend it (which would create a duplicate), and report a late failure. */
+            commit.then(
+                () => quotaRecovered(),
+                error => {
+                    if (!noteQuotaError(error)) {
+                        console.error(error);
+                        toast('A queued message could not be sent.', 'error');
+                    }
+                }
+            );
+
+            toast('Still sending… it will be delivered when Firebase responds. Please do not resend.');
+        } else {
+            quotaRecovered();
+        }
 
         clearReply();
 
@@ -2534,12 +3000,13 @@ async function deliver(body, att) {
     } catch (error) {
         console.error(error);
 
-        toast(
-            error.message === 'TOO_BIG'
-                ? 'That file is too large to send.'
-                : 'Message could not be sent.',
-            'error'
-        );
+        if (error.message === 'TOO_BIG') {
+            toast('That file is too large to send.', 'error');
+        } else if (noteQuotaError(error)) {
+            toast('Message not sent: the free Firebase daily limit was reached.', 'error');
+        } else {
+            toast('Message could not be sent.', 'error');
+        }
 
         return false;
 
@@ -2578,99 +3045,161 @@ function autosize(textarea) {
 
 /* -------------------- Live subscriptions -------------------- */
 
+/* Creates the conversation and request listeners (once per session).
+   Resolves after the first conversations snapshot; rejects if it fails. */
 function subscribeRealtime() {
     const me = state.me.id;
 
-    const conversationsUnsub = onSnapshot(
-        query(
-            collection(db, 'conversations'),
-            where('memberIds', 'array-contains', me),
-            limit(100)
-        ),
+    return new Promise((resolve, reject) => {
+        let first = true;
 
-        async snapshot => {
-            const activeId = state.activeConvId;
+        const finishFirst = error => {
+            if (!first) return;
+            first = false;
 
-            state.conversations = snapshot.docs.map(d =>
-                normalizeConversation(d, me)
-            );
+            if (error) reject(error);
+            else resolve();
+        };
 
-            sortConversations();
+        const conversationsUnsub = onSnapshot(
+            query(
+                collection(db, 'conversations'),
+                where('memberIds', 'array-contains', me),
+                limit(100)
+            ),
 
-            await ensureProfiles(
-                state.conversations.flatMap(c => c.memberIds || [])
-            );
+            async snapshot => {
+                try {
+                    countSnapshot('listener: conversations', snapshot);
 
-            if (state.me?.id !== me) return;
+                    const activeId = state.activeConvId;
 
-            /* Keep the open chat's unread counter at zero while it is visible. */
-            const open = getConv(state.activeConvId);
+                    state.conversations = snapshot.docs.map(d =>
+                        normalizeConversation(d, me)
+                    );
 
-            if (open && open.unread > 0 && document.visibilityState === 'visible') {
-                open.unread = 0;
+                    sortConversations();
 
-                updateDoc(doc(db, 'conversations', open.id), {
-                    [`unreadCounts.${me}`]: 0
-                }).catch(console.error);
-            }
-
-            renderConversations();
-            updateBadges();
-
-            if (activeId && !getConv(activeId)) {
-                $('#dlg-group-info').close();
-                showEmpty();
-                return;
-            }
-
-            if (state.activeConvId) {
-                updateChatHeader();
-                updateComposer();
-
-                const current = getConv(state.activeConvId);
-
-                if (current?.type === 'group') {
-                    await loadGroupMembers(current.id);
+                    /* Only DM partners need a profile (for the photo). Group names come
+                       from memberUsernames; group members load when the group is opened. */
+                    await ensureProfiles(
+                        state.conversations
+                            .filter(c => c.type === 'dm')
+                            .map(c => c.other_user_id)
+                    );
 
                     if (state.me?.id !== me) return;
 
-                    if ($('#dlg-group-info').open) renderGroupInfo();
+                    /* Keep the open chat's unread counter at zero while it is visible. */
+                    const open = getConv(state.activeConvId);
+
+                    if (open && open.unread > 0 && document.visibilityState === 'visible') {
+                        unreadToClear.add(open.id);
+                        open.unread = 0;
+                        scheduleReadFlush(READ_FLUSH_DELAY);
+                    }
+
+                    renderConversations();
+                    updateBadges();
+
+                    if (pendingOpenId && getConv(pendingOpenId)) {
+                        const id = pendingOpenId;
+
+                        pendingOpenId = null;
+                        clearTimeout(pendingOpenTimer);
+
+                        switchTab('chats');
+                        openConversation(id);
+                    }
+
+                    if (activeId && !getConv(activeId)) {
+                        $('#dlg-group-info').close();
+                        showEmpty();
+                        return;
+                    }
+
+                    if (state.activeConvId) {
+                        updateChatHeader();
+                        updateComposer();
+
+                        const current = getConv(state.activeConvId);
+
+                        if (current?.type === 'group') {
+                            await loadGroupMembers(current.id);
+
+                            if (state.me?.id !== me) return;
+
+                            if ($('#dlg-group-info').open) renderGroupInfo();
+                        }
+                    }
+
+                } finally {
+                    finishFirst();
                 }
+            },
+
+            error => {
+                if (!noteQuotaError(error)) console.error('Conversation listener:', error);
+                finishFirst(error);
             }
-        },
+        );
 
-        error => console.error('Conversation listener:', error)
-    );
+        state.unsubscribers.push(conversationsUnsub);
 
-    state.unsubscribers.push(conversationsUnsub);
+        const incomingUnsub = onSnapshot(
+            query(
+                collection(db, 'dmRequests'),
+                where('toUid', '==', me),
+                where('status', '==', 'pending'),
+                limit(100)
+            ),
+            snapshot => {
+                if (state.me?.id !== me) return;
 
-    const incomingUnsub = onSnapshot(
-        query(
-            collection(db, 'dmRequests'),
-            where('toUid', '==', me),
-            where('status', '==', 'pending'),
-            limit(100)
-        ),
-        () => refreshRequests(),
-        error => console.error('Incoming requests listener:', error)
-    );
+                countSnapshot('listener: incoming requests', snapshot);
 
-    const outgoingUnsub = onSnapshot(
-        query(
-            collection(db, 'dmRequests'),
-            where('fromUid', '==', me),
-            limit(100)
-        ),
-        () => refreshRequests(),
-        error => console.error('Outgoing requests listener:', error)
-    );
+                incomingDocs = snapshot.docs.map(d => ({
+                    id: d.id,
+                    ...d.data({ serverTimestamps: 'estimate' })
+                }));
 
-    state.unsubscribers.push(incomingUnsub, outgoingUnsub);
+                afterRequestsChanged().catch(console.error);
+            },
+            error => {
+                if (!noteQuotaError(error)) console.error('Incoming requests listener:', error);
+            }
+        );
+
+        const outgoingUnsub = onSnapshot(
+            query(
+                collection(db, 'dmRequests'),
+                where('fromUid', '==', me),
+                limit(100)
+            ),
+            snapshot => {
+                if (state.me?.id !== me) return;
+
+                countSnapshot('listener: outgoing requests', snapshot);
+
+                outgoingDocs = snapshot.docs.map(d => ({
+                    id: d.id,
+                    ...d.data({ serverTimestamps: 'estimate' })
+                }));
+
+                afterRequestsChanged().catch(console.error);
+            },
+            error => {
+                if (!noteQuotaError(error)) console.error('Outgoing requests listener:', error);
+            }
+        );
+
+        state.unsubscribers.push(incomingUnsub, outgoingUnsub);
+    });
 }
 
+/* The single source for the open chat: its first snapshot builds the view,
+   later snapshots merge into it. There is no separate initial getDocs. */
 function subscribeMessages(convId) {
-    stopMessageListener();
-
     const messagesQuery = query(
         collection(db, 'conversations', convId, 'messages'),
         orderBy('createdAt', 'desc'),
@@ -2684,10 +3213,13 @@ function subscribeMessages(convId) {
             if (state.activeConvId !== convId) return;
 
             const rows = snapshot.docs
-                .map(d => mapMessage(d.id, d.data(), convId))
+                .map(d => mapMessage(d.id, d.data({ serverTimestamps: 'estimate' }), convId))
                 .reverse();
 
+            countSnapshot('listener: open chat messages', snapshot);
+
             const bucket = state.msgs.get(convId);
+            const firstLoad = !bucket;
 
             const previousIds = new Set(bucket?.items.map(m => m.id) || []);
 
@@ -2711,8 +3243,12 @@ function subscribeMessages(convId) {
 
             state.msgs.set(convId, {
                 items: merged,
-                hasMore: bucket?.hasMore ?? snapshot.size === PAGE_SIZE,
-                cursor: bucket?.cursor ?? null
+                hasMore: bucket ? bucket.hasMore : snapshot.size >= PAGE_SIZE,
+                cursor: bucket
+                    ? bucket.cursor
+                    : (snapshot.docs.length
+                        ? snapshot.docs[snapshot.docs.length - 1]
+                        : null)
             });
 
             renderMessages();
@@ -2721,14 +3257,17 @@ function subscribeMessages(convId) {
                 !previousIds.has(m.id) && m.sender_id === state.me.id
             );
 
-            if (nearBottom || newOwnMessage) {
+            if (firstLoad || nearBottom || newOwnMessage) {
                 scrollToBottom();
             }
 
-            markMessagesRead(convId).catch(console.error);
+            quotaRecovered();
+            scheduleReadFlush(READ_FLUSH_DELAY);
         },
 
         error => {
+            if (noteQuotaError(error)) return;
+
             console.error('Message listener:', error);
             toast('Could not sync messages.', 'error');
         }
@@ -2757,12 +3296,12 @@ function stopTypingListeners() {
     state.typingActive = false;
 }
 
-function clearTypingStatus() {
-    if (!state.me || !state.activeConvId) return;
+function clearTypingStatus(convId = state.activeConvId) {
+    if (!state.me || !convId) return;
 
     const typingRef = ref(
         rtdb,
-        `typing/${state.activeConvId}/${state.me.id}`
+        `typing/${convId}/${state.me.id}`
     );
 
     set(typingRef, {
@@ -2872,6 +3411,37 @@ function subscribeTyping(convId) {
 
 /* -------------------- Presence -------------------- */
 
+/* Coalesces bursts of presence changes into one render. Profiles of online users
+   are fetched only while the People tab is open (the only place that lists them). */
+function schedulePresenceRender() {
+    clearTimeout(presenceTimer);
+
+    presenceTimer = setTimeout(async () => {
+        const uid = state.me?.id;
+        if (!uid) return;
+
+        if (state.tab === 'people') {
+            await ensureProfiles(
+                [...state.online].filter(id => id !== uid).slice(0, 100)
+            );
+
+            if (state.me?.id !== uid) return;
+        }
+
+        renderOnlineList();
+        renderConversations();
+        updateChatHeader();
+
+        /* Re-render the profile page only if the viewed person's status changed,
+           so a note being typed there is not wiped by unrelated presence events. */
+        if (state.activeProfileId) {
+            const nowOnline = state.online.has(state.activeProfileId);
+
+            if (nowOnline !== shownProfileOnline) refreshProfileView();
+        }
+    }, 300);
+}
+
 function startPresence() {
     const uid = state.me.id;
 
@@ -2908,7 +3478,9 @@ function startPresence() {
     state.presenceUnsub = onValue(
         ref(rtdb, 'status'),
 
-        async snapshot => {
+        snapshot => {
+            if (state.me?.id !== uid) return;
+
             const data = snapshot.val() || {};
 
             state.online = new Set(
@@ -2917,14 +3489,7 @@ function startPresence() {
                     .map(([id]) => id)
             );
 
-            await ensureProfiles([...state.online]);
-
-            if (state.me?.id !== uid) return;
-
-            renderOnlineList();
-            renderConversations();
-            updateChatHeader();
-            refreshProfileView();
+            schedulePresenceRender();
         },
 
         error => console.error('Presence listener:', error)
@@ -2957,11 +3522,16 @@ async function sendRequest(userId, text = '') {
         );
 
         await runTransaction(db, async transaction => {
-            const [existing, reverse, ...slotSnaps] = await Promise.all([
+            /* Slot documents are only read when there is a note to store. */
+            const reads = [
                 transaction.get(requestRef),
-                transaction.get(reverseRef),
-                ...slots.map(slotRef => transaction.get(slotRef))
-            ]);
+                transaction.get(reverseRef)
+            ];
+
+            if (note) slots.forEach(slotRef => reads.push(transaction.get(slotRef)));
+
+            const [existing, reverse, ...slotSnaps] = await Promise.all(reads);
+            countReads('transaction: send request', reads.length);
 
             if (reverse.exists() && reverse.data().status === 'pending') {
                 throw new Error(
@@ -2995,26 +3565,33 @@ async function sendRequest(userId, text = '') {
                 });
             }
 
-            const free = slotSnaps.findIndex(snap => !snap.exists());
+            if (note) {
+                const free = slotSnaps.findIndex(snap => !snap.exists());
 
-            if (note && free !== -1) {
-                transaction.set(slots[free], {
-                    senderId: state.me.id,
-                    body: note,
-                    createdAt: serverTimestamp()
-                });
+                if (free !== -1) {
+                    transaction.set(slots[free], {
+                        senderId: state.me.id,
+                        body: note,
+                        createdAt: serverTimestamp()
+                    });
+                }
             }
-        });
+        }, { maxAttempts: 2 });
 
         noteDrafts.delete(userId);
 
         toast('Request sent');
 
-        await loadRequests();
+        /* No reload: the outgoing-requests listener delivers the new request. */
 
     } catch (error) {
         console.error(error);
-        toast(error.message || 'Could not send request.', 'error');
+
+        if (noteQuotaError(error)) {
+            toast('Firebase daily limit reached. Please try again later.', 'error');
+        } else {
+            toast(error.message || 'Could not send request.', 'error');
+        }
 
     } finally {
         requestBusy = false;
@@ -3022,13 +3599,25 @@ async function sendRequest(userId, text = '') {
 }
 
 async function respondRequest(requestId, accept) {
+    if (respondBusy.has(requestId)) return;
+
+    respondBusy.add(requestId);
+    renderRequests();
+
     const requestRef = doc(db, 'dmRequests', requestId);
 
     try {
+        /* Usernames come from the cache (already loaded for the requests list),
+           so the transaction does not need to read two extra profile documents. */
+        const local = incomingDocs.find(r => r.id === requestId);
+
+        if (accept && local) await ensureProfiles([local.fromUid]);
+
         let conversationId = null;
 
         await runTransaction(db, async transaction => {
             const requestSnap = await transaction.get(requestRef);
+            countReads('transaction: respond request');
 
             if (!requestSnap.exists()) {
                 throw new Error('Request not found.');
@@ -3051,22 +3640,21 @@ async function respondRequest(requestId, accept) {
                 conversationRef = doc(db, 'conversations', conversationId);
 
                 const existing = await transaction.get(conversationRef);
+                countReads('transaction: respond request');
 
                 if (!existing.exists()) {
-                    const [fromProfile, toProfile] = await Promise.all([
-                        transaction.get(doc(db, 'users', request.fromUid)),
-                        transaction.get(doc(db, 'users', request.toUid))
-                    ]);
+                    const nameOf = uid =>
+                        state.profiles.get(uid)?.username ||
+                        usernameHints.get(uid) ||
+                        'Unknown';
 
                     conversationData = {
                         type: 'dm',
                         memberIds: members,
 
                         memberUsernames: {
-                            [request.fromUid]:
-                                fromProfile.data()?.username || 'Unknown',
-                            [request.toUid]:
-                                toProfile.data()?.username || 'Unknown'
+                            [request.fromUid]: nameOf(request.fromUid),
+                            [request.toUid]: nameOf(request.toUid)
                         },
 
                         unreadCounts: {
@@ -3089,19 +3677,42 @@ async function respondRequest(requestId, accept) {
             if (conversationData) {
                 transaction.set(conversationRef, conversationData);
             }
-        });
+        }, { maxAttempts: 2 });
 
-        await Promise.all([loadRequests(), loadConversations()]);
-
+        /* Listeners deliver the updated requests and the new conversation. */
         if (accept && conversationId) {
-            switchTab('chats');
-            await openConversation(conversationId);
+            if (getConv(conversationId)) {
+                switchTab('chats');
+                await openConversation(conversationId);
+            } else {
+                setPendingOpen(conversationId);
+            }
         }
 
     } catch (error) {
         console.error(error);
-        toast(error.message || 'Could not update request.', 'error');
+
+        if (noteQuotaError(error)) {
+            toast('Firebase daily limit reached. Please try again later.', 'error');
+        } else {
+            toast(error.message || 'Could not update request.', 'error');
+        }
+
+    } finally {
+        respondBusy.delete(requestId);
+        renderRequests();
     }
+}
+
+/* Opens a conversation as soon as the conversations listener delivers it. */
+function setPendingOpen(id) {
+    pendingOpenId = id;
+
+    clearTimeout(pendingOpenTimer);
+
+    pendingOpenTimer = setTimeout(() => {
+        if (pendingOpenId === id) pendingOpenId = null;
+    }, 15000);
 }
 
 /* -------------------- Profiles, blocking, reporting -------------------- */
@@ -3122,18 +3733,44 @@ async function openProfile(userId) {
     );
 
     try {
-        const snap = await getDoc(doc(db, 'users', userId));
+        const cached = userId === state.me.id
+            ? state.me
+            : state.profiles.get(userId);
 
-        if (state.activeProfileId !== userId) return;
+        const fresh = cached &&
+            (userId === state.me.id ||
+                Date.now() - (profileFetchedAt.get(userId) || 0) < PROFILE_TTL);
 
-        if (!snap.exists()) {
-            $('#profile-body').replaceChildren(
-                el('p', { class: 'empty-note', text: 'User not found.' })
-            );
-            return;
+        let profile = null;
+
+        if (fresh) {
+            profile = { ...cached, id: userId };
+        } else {
+            try {
+                const snap = await getDoc(doc(db, 'users', userId));
+                countReads('getDoc: profile view');
+
+                if (state.activeProfileId !== userId) return;
+
+                if (!snap.exists()) {
+                    $('#profile-body').replaceChildren(
+                        el('p', { class: 'empty-note', text: 'User not found.' })
+                    );
+                    return;
+                }
+
+                profile = { id: userId, ...snap.data() };
+
+            } catch (error) {
+                /* Fall back to a (possibly stale) cached copy instead of failing. */
+                if (!cached) throw error;
+
+                noteQuotaError(error);
+                profile = { ...cached, id: userId };
+            }
         }
 
-        const profile = { id: userId, ...snap.data() };
+        if (state.activeProfileId !== userId) return;
 
         cacheProfile(profile);
         state.profileView = profile;
@@ -3141,8 +3778,7 @@ async function openProfile(userId) {
         renderProfile(profile);
 
     } catch (error) {
-        console.error(error);
-        toast('Could not load profile.', 'error');
+        failToast(error, 'Could not load profile.');
     }
 }
 
@@ -3158,6 +3794,8 @@ function renderProfile(profile) {
 
     const isMe = profile.id === state.me.id;
     const online = isMe || state.online.has(profile.id);
+
+    shownProfileOnline = state.online.has(profile.id);
 
     body.append(
         avatar(profile.username, {
@@ -3272,14 +3910,12 @@ async function blockUser(userId, username) {
 
         toast(`${username} blocked`);
 
-        await loadRequests();
-
+        /* Local filter of the request snapshots: no extra queries. */
+        rebuildRequests();
         updateComposer();
-        refreshProfileView();
 
     } catch (error) {
-        console.error(error);
-        toast('Could not block this user.', 'error');
+        failToast(error, 'Could not block this user.');
     }
 }
 
@@ -3291,14 +3927,11 @@ async function unblockUser(userId) {
 
         toast('User unblocked');
 
-        await loadRequests();
-
+        rebuildRequests();
         updateComposer();
-        refreshProfileView();
 
     } catch (error) {
-        console.error(error);
-        toast('Could not unblock this user.', 'error');
+        failToast(error, 'Could not unblock this user.');
     }
 }
 
@@ -3337,8 +3970,9 @@ async function submitReport(event) {
     } catch (error) {
         console.error(error);
 
-        $('#report-error').textContent =
-            'Could not submit the report. Please try again.';
+        $('#report-error').textContent = noteQuotaError(error)
+            ? 'The free Firebase daily limit was reached. Please try again later.'
+            : 'Could not submit the report. Please try again.';
 
     } finally {
         submit.disabled = false;
@@ -3352,10 +3986,12 @@ async function saveBio() {
     button.disabled = true;
 
     try {
-        await updateDoc(doc(db, 'users', state.me.id), { bio });
+        if (bio !== (state.me.bio || '')) {
+            await updateDoc(doc(db, 'users', state.me.id), { bio });
 
-        state.me.bio = bio;
-        cacheProfile(state.me);
+            state.me.bio = bio;
+            cacheProfile(state.me);
+        }
 
         $('#me-bio').value = bio;
         $('#bio-count').textContent = `${bio.length}/${MAX_BIO_LEN}`;
@@ -3363,8 +3999,7 @@ async function saveBio() {
         toast('Profile saved');
 
     } catch (error) {
-        console.error(error);
-        toast('Could not save your bio.', 'error');
+        failToast(error, 'Could not save your bio.');
 
     } finally {
         button.disabled = false;
@@ -3409,8 +4044,7 @@ async function onPhotoPicked(event) {
         toast('Profile photo updated');
 
     } catch (error) {
-        console.error(error);
-        toast('Could not update your photo.', 'error');
+        failToast(error, 'Could not update your photo.');
 
     } finally {
         button.disabled = false;
@@ -3430,8 +4064,7 @@ async function removePhoto() {
         toast('Profile photo removed');
 
     } catch (error) {
-        console.error(error);
-        toast('Could not remove your photo.', 'error');
+        failToast(error, 'Could not remove your photo.');
     }
 }
 
@@ -3497,45 +4130,47 @@ async function submitGroup(event) {
     button.disabled = true;
 
     try {
-        const batch = writeBatch(db);
         const groupRef = doc(collection(db, 'conversations'));
 
         const memberUsernames = {};
 
+        /* Cached for everyone in the contact list; no reads in the normal case. */
         await ensureProfiles(memberIds);
 
         memberIds.forEach(uid => {
             memberUsernames[uid] = usernameOf(uid);
         });
 
-        batch.set(groupRef, {
-            type: 'group',
-            name,
-            memberIds,
-            memberUsernames,
-            adminUid: state.me.id,
+        /* The conversations listener delivers the new group; open it when it arrives. */
+        setPendingOpen(groupRef.id);
 
-            unreadCounts: Object.fromEntries(memberIds.map(id => [id, 0])),
+        try {
+            await setDoc(groupRef, {
+                type: 'group',
+                name,
+                memberIds,
+                memberUsernames,
+                adminUid: state.me.id,
 
-            createdAt: serverTimestamp(),
-            lastMessage: '',
-            lastSenderId: ''
-        });
+                unreadCounts: Object.fromEntries(memberIds.map(id => [id, 0])),
 
-        await batch.commit();
+                createdAt: serverTimestamp(),
+                lastMessage: '',
+                lastSenderId: ''
+            });
+        } catch (error) {
+            pendingOpenId = null;
+            throw error;
+        }
 
         $('#dlg-group').close();
-
-        await loadConversations();
-
-        switchTab('chats');
-        await openConversation(groupRef.id);
 
     } catch (error) {
         console.error(error);
 
-        $('#group-error').textContent =
-            'Could not create the group. Check your database rules.';
+        $('#group-error').textContent = noteQuotaError(error)
+            ? 'The free Firebase daily limit was reached. Please try again later.'
+            : 'Could not create the group. Check your database rules.';
 
     } finally {
         button.disabled = false;
@@ -3648,7 +4283,10 @@ async function saveGroupName() {
 
     } catch (error) {
         console.error(error);
-        $('#info-error').textContent = 'Could not rename the group.';
+
+        $('#info-error').textContent = noteQuotaError(error)
+            ? 'The free Firebase daily limit was reached. Try again later.'
+            : 'Could not rename the group.';
 
     } finally {
         button.disabled = false;
@@ -3667,7 +4305,10 @@ async function setGroupPhoto(photo) {
 
     } catch (error) {
         console.error(error);
-        $('#info-error').textContent = 'Could not update the group image.';
+
+        $('#info-error').textContent = noteQuotaError(error)
+            ? 'The free Firebase daily limit was reached. Try again later.'
+            : 'Could not update the group image.';
     }
 }
 
@@ -3705,17 +4346,15 @@ async function addGroupMember() {
             [`unreadCounts.${userId}`]: 0
         });
 
-        await loadConversations();
-        await loadGroupMembers(conv.id);
-
-        updateChatHeader();
-        renderGroupInfo();
-
+        /* The conversations listener refreshes the member list and header. */
         toast('Member added');
 
     } catch (error) {
         console.error(error);
-        $('#info-error').textContent = 'Could not add this member.';
+
+        $('#info-error').textContent = noteQuotaError(error)
+            ? 'The free Firebase daily limit was reached. Try again later.'
+            : 'Could not add this member.';
     }
 }
 
@@ -3739,6 +4378,9 @@ async function leaveGroup() {
     if (!ok) return;
 
     try {
+        /* Stop listening to the group's messages before losing access to them. */
+        stopMessageListener();
+
         await updateDoc(doc(db, 'conversations', conv.id), {
             memberIds: arrayRemove(state.me.id)
         });
@@ -3748,13 +4390,22 @@ async function leaveGroup() {
         state.msgs.delete(conv.id);
 
         showEmpty();
-        await loadConversations();
 
+        /* The conversations listener drops the group from the list. */
         toast('You left the group');
 
     } catch (error) {
         console.error(error);
-        $('#info-error').textContent = 'Could not leave the group.';
+
+        $('#info-error').textContent = noteQuotaError(error)
+            ? 'The free Firebase daily limit was reached. Try again later.'
+            : 'Could not leave the group.';
+
+        /* Re-attach the listeners if we are still in the chat. */
+        if (state.activeConvId === conv.id && !state.messageUnsub) {
+            subscribeMessages(conv.id);
+            subscribeTyping(conv.id);
+        }
     }
 }
 
@@ -3873,7 +4524,7 @@ function bindUI() {
     });
 
     window.addEventListener('pagehide', () => {
-        if (state.me && state.activeConvId) {
+        if (state.me && state.activeConvId && state.typingActive) {
             clearTypingStatus();
         }
     });
