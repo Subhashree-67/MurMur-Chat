@@ -31,7 +31,7 @@ import {
     getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
     addDoc, collection, query, where, orderBy, limit,
     getDocs, onSnapshot, runTransaction, serverTimestamp,
-    writeBatch, arrayUnion, arrayRemove, startAfter, increment
+    writeBatch, deleteField, arrayUnion, arrayRemove, startAfter, increment
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 
 import {
@@ -90,6 +90,10 @@ const MEDIA_FAIL_TTL = 60 * 1000;
 const READ_FLUSH_DELAY = 700;
 
 const DEFAULT_ACCENT = '#24262b';
+const REACTIONS = ['❤️', '👍', '👎', '😂', '😮', '😢', '😡', '🔥', '🎉', '🙏', '👀', '💯'];
+const drafts = new Map(); /* conversation id -> unsent text */
+let giftMode = false;
+let reactTarget = null;
 
 const ACCENTS = [
     { id: '#24262b', label: 'Charcoal' },
@@ -279,7 +283,7 @@ function cleanText(value, max) {
 }
 
 function usernameOf(uid) {
-    return state.profiles.get(uid)?.username || usernameHints.get(uid) || 'unknown';
+    return usernameHints.get(uid) || state.profiles.get(uid)?.username || 'unknown';
 }
 
 function getConv(id) {
@@ -1171,6 +1175,8 @@ function teardown() {
     noteStamps.clear();
     noteLoading.clear();
     noteDrafts.clear();
+    drafts.clear();
+    $('#composer-input').value = '';
     usernameHints.clear();
     profileFetchedAt.clear();
     profilePromises.clear();
@@ -1395,7 +1401,10 @@ function mapMessage(id, data, convId) {
             : null,
         attachment: data.attachment && typeof data.attachment === 'object'
             ? data.attachment
-            : null
+            : null,
+        gift: data.gift === true,
+        openedBy: Array.isArray(data.openedBy) ? data.openedBy : [],
+        reactions: { ...(data.reactions || {}) }
     };
 }
 
@@ -1458,6 +1467,7 @@ async function loadGroupMembers(convId) {
 
 function renderMe() {
     $('#me-username').textContent = state.me.username;
+    $('#me-rename').value = state.me.username;
 
     $('#me-avatar').replaceChildren(
         avatar(state.me.username, {
@@ -1887,6 +1897,8 @@ async function openConversation(id) {
     state.msgs.delete(id);
 
     showView('chat');
+    $('#composer-input').value = drafts.get(id) || '';
+    autosize($('#composer-input'));
     renderConversations();
     applyChatSettings();
     updateChatHeader();
@@ -1975,6 +1987,7 @@ function updateComposer() {
     $('#btn-send').disabled = blocked;
     $('#btn-attach').disabled = blocked;
     $('#btn-mic').disabled = blocked;
+    $('#btn-gift').disabled = blocked;
 }
 
 /* ----- message helpers ----- */
@@ -1986,6 +1999,8 @@ function attachmentLabel(att) {
 }
 
 function previewOf(message) {
+    if (message.gift) return '🎁 Gift';
+
     const text = (message.body || '').replace(/\s+/g, ' ').trim();
 
     if (text) return text.slice(0, 100);
@@ -2187,28 +2202,150 @@ function renderAttachment(convId, message) {
 
 /* ----- likes ----- */
 
-async function toggleLike(message) {
-    const convId = state.activeConvId;
-    if (!convId || !state.me || likeBusy.has(message.id)) return;
+/* Older "likes" are shown as hearts; new reactions are one emoji per person. */
+function reactionsOf(message) {
+    const all = Object.fromEntries(message.likes.map(uid => [uid, '❤️']));
+    return { ...all, ...message.reactions };
+}
 
-    const conv = getConv(convId);
+function messageRefOf(message) {
+    return doc(db, 'conversations', message.conversation_id, 'messages', message.id);
+}
+
+/* Choosing your current emoji again removes it. */
+async function react(message, emoji) {
+    const me = state.me?.id;
+    if (!me || likeBusy.has(message.id)) return;
+
+    const conv = getConv(message.conversation_id);
     if (conv?.type === 'dm' && state.blocked.has(conv.other_user_id)) return;
 
-    /* A double click selects a word; clear that so the bubble doesn't flash blue. */
     window.getSelection()?.removeAllRanges();
 
-    const liked = message.likes.includes(state.me.id);
+    const remove = reactionsOf(message)[me] === emoji;
+    const changes = { [`reactions.${me}`]: remove ? deleteField() : emoji };
+    if (message.likes.includes(me)) changes.likes = arrayRemove(me);
+
     likeBusy.add(message.id);
 
     try {
-        await updateDoc(
-            doc(db, 'conversations', convId, 'messages', message.id),
-            { likes: liked ? arrayRemove(state.me.id) : arrayUnion(state.me.id) }
-        );
+        await updateDoc(messageRefOf(message), changes);
+
+        /* Older pages have no live listener, so update them here too. */
+        const item = state.msgs.get(message.conversation_id)?.items
+            .find(m => m.id === message.id);
+
+        if (item) {
+            item.likes = item.likes.filter(uid => uid !== me);
+            if (remove) delete item.reactions[me];
+            else item.reactions[me] = emoji;
+            renderMessages();
+        }
     } catch (error) {
-        failToast(error, 'Could not update like.');
+        failToast(error, 'Could not update your reaction.');
     } finally {
         likeBusy.delete(message.id);
+    }
+}
+
+function openReactions(message, wrapped) {
+    reactTarget = message;
+
+    $('#react-grid').replaceChildren(...REACTIONS.map(emoji =>
+        btn(emoji, '', () => {
+            $('#dlg-react').close();
+            react(reactTarget, emoji);
+        })
+    ));
+
+    $('#btn-copy').hidden = wrapped || !message.body;
+    $('#dlg-react').showModal();
+}
+
+async function copyMessage() {
+    try {
+        await navigator.clipboard.writeText(reactTarget.body);
+        toast('Copied');
+        $('#dlg-react').close();
+    } catch {
+        toast('Could not copy.', 'error');
+    }
+}
+
+async function openGift(message) {
+    const me = state.me.id;
+
+    try {
+        await updateDoc(messageRefOf(message), { openedBy: arrayUnion(me) });
+
+        const item = state.msgs.get(message.conversation_id)?.items
+            .find(m => m.id === message.id);
+
+        if (item && !item.openedBy.includes(me)) item.openedBy.push(me);
+        renderMessages();
+    } catch (error) {
+        failToast(error, 'Could not open the gift.');
+    }
+}
+
+function setGiftMode(on) {
+    giftMode = on;
+    $('#btn-gift').setAttribute('aria-pressed', String(on));
+    $('#composer-input').placeholder = on ? 'Write your surprise' : 'Write a message';
+}
+
+/* -------------------- Change username -------------------- */
+
+async function changeUsername() {
+    const name = cleanText($('#me-rename').value, 20);
+    const old = state.me.username;
+
+    if (name === old) return;
+
+    if (!USERNAME_RE.test(name)) {
+        toast('Use 3–20 letters, numbers or underscores.', 'error');
+        return;
+    }
+
+    const me = state.me.id;
+    const lower = name.toLowerCase();
+    const oldLower = old.toLowerCase();
+    const button = $('#btn-rename');
+    button.disabled = true;
+
+    try {
+        await runTransaction(db, async transaction => {
+            const newRef = doc(db, 'usernames', lower);
+            const snap = await transaction.get(newRef);
+
+            if (snap.exists() && snap.data().uid !== me) {
+                throw new Error('USERNAME_TAKEN');
+            }
+
+            transaction.set(newRef, { uid: me, username: name, createdAt: serverTimestamp() });
+            if (lower !== oldLower) transaction.delete(doc(db, 'usernames', oldLower));
+            transaction.update(doc(db, 'users', me), { username: name, usernameLower: lower });
+        });
+
+        state.me.username = name;
+        usernameHints.set(me, name);
+        cacheProfile(state.me);
+        searchCache.clear();
+        refreshAvatars();
+
+        /* Update the name stored in each chat. One failure must not block the rest. */
+        const results = await Promise.allSettled(state.conversations.map(conv =>
+            updateDoc(doc(db, 'conversations', conv.id), { [`memberUsernames.${me}`]: name })
+        ));
+
+        toast(results.some(r => r.status === 'rejected')
+            ? 'Username changed, but some chats still show the old name.'
+            : 'Username changed');
+    } catch (error) {
+        if (error.message === 'USERNAME_TAKEN') toast('That username is already taken.', 'error');
+        else failToast(error, 'Could not change your username.');
+    } finally {
+        button.disabled = false;
     }
 }
 
@@ -2318,16 +2455,30 @@ function renderMessages() {
 
         const bubble = el('div', {
             class: `bubble${message.attachment ? ' has-attachment' : ''}`,
-            ondblclick: () => toggleLike(message)
+            ondblclick: () => react(message, '❤️')
         });
 
         if (message.replyTo) bubble.append(renderQuote(message.replyTo));
 
-        if (message.attachment) {
+        const wrapped = message.gift && !mine &&
+            !message.openedBy.includes(state.me.id);
+
+        if (wrapped) {
+            bubble.append(el('button', {
+                class: 'gift',
+                type: 'button',
+                onclick: () => openGift(message)
+            }, el('span', { class: 'gift-box', text: '🎁' }), 'Tap to unwrap'));
+        } else if (message.gift) {
+            bubble.classList.add('unwrapped');
+            bubble.append(el('span', { class: 'gift-tag', text: '🎁 Gift' }));
+        }
+
+        if (message.attachment && !wrapped) {
             bubble.append(renderAttachment(conv.id, message));
         }
 
-        if (message.body) {
+        if (message.body && !wrapped) {
             bubble.append(el('span', { class: 'msg-text', text: message.body }));
         }
 
@@ -2341,22 +2492,35 @@ function renderMessages() {
             onclick: () => setReply(message)
         }, svgIcon(ICON_REPLY));
 
+        const reactBtn = el('button', {
+            class: 'reply-btn',
+            type: 'button',
+            title: 'React',
+            'aria-label': 'React',
+            text: '☺',
+            onclick: () => openReactions(message, wrapped)
+        });
+
         row.append(el('div', { class: 'bubble-line' },
-            ...(mine ? [replyBtn, bubble] : [bubble, replyBtn])
+            ...(mine ? [reactBtn, replyBtn, bubble] : [bubble, replyBtn, reactBtn])
         ));
 
-        if (message.likes.length) {
-            const likedByMe = message.likes.includes(state.me.id);
+        const all = reactionsOf(message);
+        const chips = el('div', { class: 'chips' });
 
-            row.append(el('button', {
-                class: `like-chip${likedByMe ? ' mine' : ''}`,
+        for (const emoji of new Set(Object.values(all))) {
+            const who = Object.keys(all).filter(uid => all[uid] === emoji);
+
+            chips.append(el('button', {
+                class: `like-chip${who.includes(state.me.id) ? ' mine' : ''}`,
                 type: 'button',
-                title: message.likes.map(usernameOf).join(', '),
-                'aria-label': `${message.likes.length} likes`,
-                onclick: () => toggleLike(message),
-                text: `❤ ${message.likes.length}`
+                title: who.map(usernameOf).join(', '),
+                text: `${emoji} ${who.length}`,
+                onclick: () => react(message, emoji)
             }));
         }
+
+        if (chips.childElementCount) row.append(chips);
 
         if (mine && message.id === lastMineId) {
             let receipt = 'Sent';
@@ -2374,6 +2538,10 @@ function renderMessages() {
                 if (readers.length > 0) {
                     receipt = `Seen by ${readers.length}`;
                 }
+            }
+
+            if (message.gift && message.openedBy.some(uid => uid !== state.me.id)) {
+                receipt += ' · Gift opened';
             }
 
             const canList = conv.type === 'group';
@@ -2862,6 +3030,7 @@ function resetComposerState() {
     stopRecording('cancel');
     clearPending();
     clearReply();
+    setGiftMode(false);
 }
 
 /* -------------------- Send messages -------------------- */
@@ -2913,7 +3082,10 @@ async function deliver(body, att) {
             'messages'
         ));
 
-        const lastMessage = body || (att ? attachmentLabel(att) : '');
+        const gift = giftMode;
+        const lastMessage = gift
+            ? '🎁 A wrapped gift'
+            : body || (att ? attachmentLabel(att) : '');
 
         const payload = {
             senderId: me,
@@ -2921,6 +3093,8 @@ async function deliver(body, att) {
             createdAt: serverTimestamp(),
             readBy: [me]
         };
+
+        if (gift) payload.gift = true;
 
         if (reply) {
             payload.replyTo = {
@@ -2994,6 +3168,7 @@ async function deliver(body, att) {
         }
 
         clearReply();
+        setGiftMode(false);
 
         return true;
 
@@ -3028,8 +3203,12 @@ async function sendMessage(event) {
 
     if (!body && !att) return;
 
+    const convId = state.activeConvId;
     const ok = await deliver(body, att);
     if (!ok) return;
+
+    drafts.delete(convId);
+    if (state.activeConvId !== convId) return;
 
     input.value = '';
     autosize(input);
@@ -4432,6 +4611,9 @@ function bindUI() {
 
     $('#btn-save-bio').addEventListener('click', saveBio);
     $('#btn-logout').addEventListener('click', logout);
+    $('#btn-rename').addEventListener('click', changeUsername);
+    $('#btn-gift').addEventListener('click', () => setGiftMode(!giftMode));
+    $('#btn-copy').addEventListener('click', copyMessage);
 
     $('#btn-change-photo').addEventListener('click', () => $('#pfp-input').click());
     $('#pfp-input').addEventListener('change', onPhotoPicked);
@@ -4463,6 +4645,7 @@ function bindUI() {
     const input = $('#composer-input');
 
     input.addEventListener('input', () => {
+        drafts.set(state.activeConvId, input.value);
         autosize(input);
         setTypingStatus(input.value.trim().length > 0);
     });
