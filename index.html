@@ -121,14 +121,21 @@
                         <div id="me-avatar"></div>
                         <div class="me-info">
                             <div id="me-username" class="me-name"></div>
-                            <div class="muted small">Your username can't be changed.</div>
-                            <div class="photo-actions">
+                                                        <div class="photo-actions">
                                 <button id="btn-change-photo" class="btn small" type="button">Change photo</button>
                                 <button id="btn-remove-photo" class="btn small ghost" type="button">Remove</button>
                             </div>
                         </div>
                     </div>
                     <input id="pfp-input" type="file" accept="image/*" hidden>
+
+                    <label class="field">
+                        <span>Username</span>
+                        <div class="inline">
+                            <input id="me-rename" type="text" maxlength="20" autocomplete="off" autocapitalize="none" spellcheck="false">
+                            <button id="btn-rename" class="btn small" type="button">Change</button>
+                        </div>
+                    </label>
 
                     <label class="field">
                         <span>
@@ -261,6 +268,7 @@
                                     d="M21 11.5l-8.6 8.6a5 5 0 0 1-7-7l8.6-8.6a3.4 3.4 0 0 1 5 5l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9" />
                             </svg>
                         </button>
+                        <button id="btn-gift" class="icon-btn" type="button" aria-label="Wrap as a gift" title="Wrap as a gift" aria-pressed="false">🎁</button>
                         <textarea id="composer-input" rows="1" maxlength="2000" placeholder="Write a message"
                             aria-label="Message"></textarea>
                         <button id="btn-mic" class="icon-btn" type="button" aria-label="Record voice message">
@@ -395,6 +403,17 @@
             <div class="dlg-actions spread">
                 <button id="btn-style-reset" class="btn danger-text" type="button">Reset</button>
                 <button class="btn primary" type="button" data-close>Done</button>
+            </div>
+        </div>
+    </dialog>
+
+    <dialog id="dlg-react">
+        <div class="dlg-body">
+            <h3>React</h3>
+            <div id="react-grid" class="react-grid"></div>
+            <div class="dlg-actions spread">
+                <button id="btn-copy" class="btn" type="button">Copy text</button>
+                <button class="btn" type="button" data-close>Close</button>
             </div>
         </div>
     </dialog>
