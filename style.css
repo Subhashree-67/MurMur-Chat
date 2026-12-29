@@ -1165,6 +1165,24 @@ dialog::backdrop { background: rgba(120, 90, 170, .3); backdrop-filter: blur(3px
 
 .toast.error { background: var(--danger); }
 
+/* ---------- Reactions and gifts ---------- */
+.chips { display: flex; flex-wrap: wrap; }
+.chips .like-chip { margin: -6px 0 0 4px; }
+.react-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+.react-grid .btn { font-size: 22px; padding: 8px 0; }
+#btn-gift[aria-pressed="true"] { background: var(--butter-soft); outline: 3px solid var(--butter); }
+.gift {
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    min-width: 150px; margin-bottom: 4px; padding: 16px; cursor: pointer;
+    border: 0; border-radius: 16px; color: #3a3350; font-weight: 800;
+    background: linear-gradient(90deg, transparent 44%, #ffd36e 44% 56%, transparent 56%), #ffe0ee;
+}
+.gift-box { font-size: 42px; }
+.gift:hover .gift-box { animation: wiggle .5s ease-in-out; }
+.gift-tag { display: block; font-size: 11px; font-weight: 800; opacity: .75; }
+.bubble.unwrapped { animation: pop-in .4s var(--bounce); }
+@keyframes wiggle { 25% { transform: rotate(-12deg); } 75% { transform: rotate(12deg); } }
+
 /* ---------- Animations ---------- */
 @keyframes toast-in {
     from { opacity: 0; transform: translateY(18px) scale(.8); }
